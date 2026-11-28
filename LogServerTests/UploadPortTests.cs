@@ -250,6 +250,49 @@ namespace cloud.charging.open.LogServer.Tests
 
         #endregion
 
+        #region AnUploadBeyondFourGiB_IsTakenWhereMaxFileSizeSaysSo()
+
+        /// <summary>
+        /// maxFileSize of 6 GiB is the upload port's limit, and an upload whose
+        /// Content-Length says 5 GiB is taken - not refused with 413 as Int32
+        /// once had it; one that ends after three bytes is refused as broken off.
+        /// </summary>
+        [Test]
+        public async Task AnUploadBeyondFourGiB_IsTakenWhereMaxFileSizeSaysSo()
+        {
+
+            var sixGiB     = 6L * 1024 * 1024 * 1024;
+            var logServer  = await Started(new JObject(new JProperty("maxFileSize", sixGiB)));
+            var made       = await logServer.AddUploader("CS001", null, "test");
+
+            Assert.That(logServer.UploadServer?.MaxHTTPBodySize, Is.EqualTo((UInt64) sixGiB));
+
+            using var tcp  = new System.Net.Sockets.TcpClient();
+            await tcp.ConnectAsync("127.0.0.1", logServer.Settings.HTTPPort.ToUInt16());
+
+            var stream     = tcp.GetStream();
+            var basic      = Convert.ToBase64String(Encoding.UTF8.GetBytes($"CS001:{made.Password}"));
+
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"PUT /CS001/huge.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {basic}\r\n" +
+                                                            $"Content-Length: {5L * 1024 * 1024 * 1024}\r\n\r\nxyz"));
+            tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+
+            using var reader  = new StreamReader(stream, Encoding.ASCII);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var status        = await reader.ReadLineAsync(timeout.Token);
+
+            await RefusedOnce(logServer);
+
+            Assert.Multiple(() => {
+                Assert.That(status,                   Does.StartWith("HTTP/1.1 400"), "taken, and broken off after three bytes");
+                Assert.That(logServer.Uploads.Count,  Is.Zero);
+                Assert.That(Directory.GetFiles(Path.Combine(logServer.Uploads.Directory, LogServerNode.HTTPIncoming)), Is.Empty);
+            });
+
+        }
+
+        #endregion
+
         #region AnUploadThatTakesLongerThanItMay_IsRefused_AndLeavesNothing()
 
         /// <summary>

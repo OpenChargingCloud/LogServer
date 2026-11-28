@@ -229,6 +229,9 @@ namespace cloud.charging.open.LogServer.Tests
             Assert.That(LogServerSettings.TryParse(JObject.Parse("""{ "httpPort": "eighty" }"""),    out _, out var error), Is.False);
             Assert.That(error,                               Does.Contain("httpPort"));
 
+            Assert.That(LogServerSettings.TryParse(JObject.Parse("""{ "maxFileSize": 10737418240 }"""), out var tenGiB, out _), Is.True, "10 GiB, beyond Int32");
+            Assert.That(tenGiB!.MaxFileSize,                 Is.EqualTo(10L * 1024 * 1024 * 1024));
+
             Assert.That(LogServerSettings.TryParse(JObject.Parse("""{ "maxFileSize": 0 }"""),        out _, out error), Is.False);
             Assert.That(error,                               Does.Contain("maxFileSize"));
 

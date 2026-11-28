@@ -83,11 +83,12 @@ namespace cloud.charging.open.LogServer
         public const            Int64     DefaultMaxFileSize    = 100L * 1024 * 1024;
 
         /// <summary>
-        /// The largest file that can be taken at all: what one HTTP request body
-        /// of Hermod's may be. It is written to the disk as it arrives, and never
-        /// held in memory - the limit is Hermod's count of its bytes.
+        /// The largest file that can be taken at all: the largest a file can be.
+        /// An HTTP upload is written to the disk as it arrives and never held in
+        /// memory, so Hermod's limit of a request body streamed - 64 bits - is the
+        /// only one, and not that of a body held in memory.
         /// </summary>
-        public const            Int64     LargestMaxFileSize    = Int32.MaxValue;
+        public const            Int64     LargestMaxFileSize    = Int64.MaxValue;
 
         /// <summary>
         /// How long one HTTP upload may take from its first byte to its last,
