@@ -19,12 +19,15 @@
 
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 using Newtonsoft.Json.Linq;
 
+using cloud.charging.open.protocols.WWCP.Node.Logging;
+using cloud.charging.open.protocols.WWCP.Node.Systemd;
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
 
@@ -84,9 +87,12 @@ namespace cloud.charging.open.LogServer.Tests
         /// <summary>
         /// A log server started with the given "logServer" section - on the
         /// loopback address, its upload port one of the tests' - and no NTS and
-        /// SSH, which these tests do not ask.
+        /// SSH, which these tests do not ask. With the sockets systemd would
+        /// have handed over, where given; the upload port is then that of the
+        /// first of them.
         /// </summary>
-        private async Task<LogServerNode> Started(JObject? LogServerSection = null)
+        private async Task<LogServerNode> Started(JObject?         LogServerSection  = null,
+                                                  SystemdSockets?  HandedOver        = null)
         {
 
             var section = LogServerSection ?? new JObject();
@@ -100,7 +106,9 @@ namespace cloud.charging.open.LogServer.Tests
 
             File.WriteAllText(Path.Combine(directory, WWCPConfigFile.DefaultFileName), configuration.ToString());
 
-            var uploadPort = TestPorts.Free();
+            var uploadPort = HandedOver?.All.FirstOrDefault() is HandedOverSocket first
+                                 ? first.Port
+                                 : TestPorts.Free();
 
             node = new LogServerNode(HTTPPort:          TestPorts.Free(),
                                      AccountsPath:      Path.Combine(directory, "accounts"),
@@ -109,6 +117,9 @@ namespace cloud.charging.open.LogServer.Tests
                                      LogToConsole:      false,
                                      BridgeDebugLog:    false,
                                      CommandLine:       settings => settings with { HTTPPort = uploadPort });
+
+            if (HandedOver is not null)
+                node.HandedOverSockets = HandedOver;
 
             await node.Start();
 
@@ -151,6 +162,53 @@ namespace cloud.charging.open.LogServer.Tests
 
         #endregion
 
+
+        #region TheUploadPortAcceptsOnTheSocketSystemdHandedOver()
+
+        /// <summary>
+        /// Under systemd with a .socket unit that holds the upload port, the
+        /// upload server accepts on the socket handed over - a file put there
+        /// is kept, and the log says so - and leaves it open when the log
+        /// server stops: it is the unit's, which keeps the port while the
+        /// service restarts.
+        /// </summary>
+        [Test]
+        public async Task TheUploadPortAcceptsOnTheSocketSystemdHandedOver()
+        {
+
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(System.Net.IPAddress.Loopback, 0));
+            socket.Listen(16);
+
+            var logServer    = await Started(HandedOver: new SystemdSockets([ new HandedOverSocket("upload", socket) ]));
+            using var http   = await Uploader(logServer, "CS001");
+
+            var response     = await http.PutAsync("CS001/diagnostics.log", new ByteArrayContent(Encoding.UTF8.GetBytes("by the socket systemd held\n")));
+
+            Assert.Multiple(() => {
+
+                Assert.That(logServer.Settings.HTTPPort.ToUInt16(), Is.EqualTo((UInt16) ((IPEndPoint) socket.LocalEndPoint!).Port));
+                Assert.That(response.StatusCode,                    Is.EqualTo(HttpStatusCode.Created));
+                Assert.That(logServer.Uploads.Count,                Is.EqualTo(1));
+
+                Assert.That(logServer.Log.Recent(200).Where(entry => entry.Tags.Contains("systemd")),
+                            Has.Some.Matches<LogEntry>(entry => entry!.Level == LogLevel.Notice &&
+                                                                entry.Message.StartsWith("The upload port accepts on the socket systemd handed over") &&
+                                                                entry.Message.Contains("'upload'")));
+
+                Assert.That(logServer.Log.Recent(200).Select(entry => entry.Message),
+                            Has.None.Contains("no listener"), "the socket was taken");
+
+            });
+
+            await logServer.DisposeAsync();
+            node = null;
+
+            Assert.That(socket.SafeHandle.IsClosed, Is.False, "the socket is the unit's");
+
+        }
+
+        #endregion
 
         #region ALargeUpload_IsWrittenToTheDiskAsItArrives_AndNeverHeldInMemory()
 

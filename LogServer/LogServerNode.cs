@@ -597,11 +597,23 @@ namespace cloud.charging.open.LogServer
         /// <summary>
         /// The upload port opened, before the node calls itself started.
         /// </summary>
+        /// <remarks>
+        /// Under systemd with a .socket unit that holds the upload port, the
+        /// upload server accepts on the socket handed over rather than binding
+        /// one of its own: the port stays open while the service restarts, a
+        /// charging station that uploads meanwhile waits rather than being
+        /// refused, and a port below 1024 needs no capability. The socket stays
+        /// the unit's - stopping the upload server leaves it open, and a start
+        /// again accepts on it again.
+        /// </remarks>
         protected override async Task OnListening()
         {
 
             if (UploadServer is null)
                 return;
+
+            if (HandedOverSocketFor(Settings.HTTPPort, "The upload port") is Socket handedOver)
+                UploadServer.ListenOn(handedOver);
 
             try
             {
