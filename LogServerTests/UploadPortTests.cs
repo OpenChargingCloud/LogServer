@@ -25,6 +25,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 using Newtonsoft.Json.Linq;
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.WWCP.Node.Logging;
 using cloud.charging.open.protocols.WWCP.Node.Systemd;
@@ -205,6 +206,31 @@ namespace cloud.charging.open.LogServer.Tests
             node = null;
 
             Assert.That(socket.SafeHandle.IsClosed, Is.False, "the socket is the unit's");
+
+        }
+
+        #endregion
+
+        #region TheUploadPort_KeepsItsLogFilesWithTheNode_NotBesideTheProgram()
+
+        /// <summary>
+        /// The HTTP API of the upload port keeps its log files in the node's
+        /// accounts directory. Hermod's default is below the program itself,
+        /// which under systemd lies read-only below /opt: the log server did not
+        /// start at all - "Read-only file system: '/opt/logservercli/default/'".
+        /// </summary>
+        [Test]
+        public async Task TheUploadPort_KeepsItsLogFilesWithTheNode_NotBesideTheProgram()
+        {
+
+            var logServer = await Started();
+
+            Assert.That(logServer.UploadServer!.TryGetHTTPAPI(HTTPPath.Root, out var api), Is.True);
+
+            Assert.Multiple(() => {
+                Assert.That(Path.GetFullPath(api!.LoggingPath), Does.StartWith(Path.GetFullPath(logServer.AccountsPath)));
+                Assert.That(api.LoggingPath,                    Does.Not.StartWith(AppContext.BaseDirectory));
+            });
 
         }
 

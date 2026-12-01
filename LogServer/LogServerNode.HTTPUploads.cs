@@ -92,7 +92,20 @@ namespace cloud.charging.open.LogServer
         private void RegisterHTTPUploads(HTTPServer Server)
         {
 
-            var api = Server.AddHTTPAPI(HTTPPath.Root);
+            // The directory of the API's log files is the node's own: without
+            // one given, Hermod makes it below the program itself, and under
+            // systemd the program lies read-only below /opt
+            // (ProtectSystem=strict) - "Read-only file system:
+            // '/opt/logservercli/default/'", and the log server did not start.
+            var api = Server.AddHTTPAPI(
+                          HTTPPath.Root,
+                          HTTPAPICreator: (server, path) => new HTTPAPI(
+                                                                server,
+                                                                RootPath:                  path,
+                                                                LoggingPath:               AccountsPath,
+                                                                RegisterWithinHTTPServer:  false
+                                                            )
+                      );
 
             api.AddHandler(HTTPPath.Root,               PutUpload,  HTTPMethod.PUT);
             api.AddHandler(HTTPPath.Root + "{path..}",  PutUpload,  HTTPMethod.PUT);
