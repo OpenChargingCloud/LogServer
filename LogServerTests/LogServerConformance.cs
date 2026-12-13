@@ -144,9 +144,19 @@ namespace cloud.charging.open.LogServer.Tests
             var content               = Encoding.UTF8.GetBytes("2026-11-24T10:00:00Z boot\n2026-11-24T10:00:01Z ready\n");
 
             var first                 = await station.PutAsync("diagnostics.log", new ByteArrayContent(content));
+            var ungrantedCrossStation = await station.PutAsync("CS002/security.log", new ByteArrayContent(content));
+
+            Assert.That(first.StatusCode,                                  Is.EqualTo(HttpStatusCode.Created),   await first.Content.ReadAsStringAsync());
+            Assert.That(ungrantedCrossStation.StatusCode,                  Is.EqualTo(HttpStatusCode.Forbidden), "an uploader is bound to its own charging station by default");
+
+            var (granted, grantedBody) = await Send(http, HttpMethod.Post, "api/v1/logServer/uploaders/stations",
+                                                    new JObject(new JProperty("id",               "CS001"),
+                                                                new JProperty("allowedStations",  new JArray("CS001", "CS002"))));
+
+            Assert.That(granted,                                           Is.EqualTo(HttpStatusCode.OK), grantedBody.ToString());
+
             var second                = await station.PutAsync("CS002/security.log", new ByteArrayContent(content));
 
-            Assert.That(first.StatusCode,                                  Is.EqualTo(HttpStatusCode.Created), await first. Content.ReadAsStringAsync());
             Assert.That(second.StatusCode,                                 Is.EqualTo(HttpStatusCode.Created), await second.Content.ReadAsStringAsync());
 
             var kept                  = JObject.Parse(await first.Content.ReadAsStringAsync());

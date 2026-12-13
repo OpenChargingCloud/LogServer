@@ -31,28 +31,69 @@ namespace cloud.charging.open.LogServer
 {
 
     /// <summary>
+    /// Whether the HTTP upload port asks for and requires TLS client
+    /// certificates chaining to a <c>clientRoot</c> trust anchor in the node's
+    /// certificate store.
+    /// </summary>
+    public enum UploadClientCertificates
+    {
+
+        /// <summary>
+        /// No client certificate is asked for during the TLS handshake.
+        /// </summary>
+        Off,
+
+        /// <summary>
+        /// A client certificate is asked for; one that chains to an active
+        /// <c>clientRoot</c> authenticates the uploader by its Common Name, and
+        /// a client presenting none may still authenticate by HTTP Basic Auth
+        /// (or upload anonymously when <c>anonymousHTTP</c> is on).
+        /// </summary>
+        Allow,
+
+        /// <summary>
+        /// Every HTTP upload must authenticate with a valid TLS client
+        /// certificate chaining to an active <c>clientRoot</c>.
+        /// </summary>
+        Require
+
+    }
+
+
+    /// <summary>
     /// What the "logServer" section of the configuration file says: where the
-    /// uploaded files are kept, and how they may arrive - by HTTP PUT on a port
-    /// of their own, and over SFTP on the node's SSH server.
+    /// uploaded files are kept, how they may arrive - by HTTP PUT on a port of
+    /// their own, and over SFTP on the node's SSH server - and what limits and
+    /// retention rules hold the store within bounds.
     /// </summary>
     /// <remarks>
     /// <code>
     /// "logServer": {
-    ///     "directory":          "uploads",
-    ///     "http":               true,
-    ///     "httpListen":         "any",
-    ///     "httpPort":           8363,
-    ///     "tls":                { "certificate": "store" },
-    ///     "publicURL":          "https://logs.example.org:8363/",
-    ///     "httpUploadTimeout":  3600,
-    ///     "anonymousHTTP":      false,
-    ///     "sftp":               true,
-    ///     "maxFileSize":        104857600
+    ///     "directory":             "uploads",
+    ///     "http":                  true,
+    ///     "httpListen":            "any",
+    ///     "httpPort":              8363,
+    ///     "tls":                   { "certificate": "store" },
+    ///     "clientCertificates":    "off",
+    ///     "publicURL":             "https://logs.example.org:8363/",
+    ///     "httpUploadTimeout":     3600,
+    ///     "anonymousHTTP":         false,
+    ///     "sftp":                  true,
+    ///     "maxFileSize":           104857600,
+    ///     "maxTotalSize":          null,
+    ///     "maxUploads":            null,
+    ///     "maxStationSize":        null,
+    ///     "maxUploadsPerStation":  null,
+    ///     "retentionDays":         null,
+    ///     "minFreeSpace":          null,
+    ///     "maxUploadsPerMinute":   null,
+    ///     "evictOldest":           false
     /// }
     /// </code>
-    /// Every key may be left out, and then reads as its default - "tls" and
-    /// "publicURL" as none. A directory, and the files of a certificate, that
-    /// are not given in full lie beside the configuration file.
+    /// Every key may be left out, and then reads as its default - "tls",
+    /// "publicURL" and the optional quotas as none. A directory, and the files
+    /// of a certificate, that are not given in full lie beside the
+    /// configuration file.
     /// </remarks>
     public sealed record LogServerSettings
     {
@@ -62,12 +103,12 @@ namespace cloud.charging.open.LogServer
         /// <summary>
         /// The section of the configuration file.
         /// </summary>
-        public const            String    SectionName           = "logServer";
+        public const            String    SectionName             = "logServer";
 
         /// <summary>
         /// Where the uploads are kept, unless another directory is given.
         /// </summary>
-        public const            String    DefaultDirectory      = "uploads";
+        public const            String    DefaultDirectory        = "uploads";
 
         /// <summary>
         /// The port HTTP uploads are taken on, unless another is given: the
@@ -75,12 +116,12 @@ namespace cloud.charging.open.LogServer
         /// charging stations can reach it while the web interface stays on the
         /// loopback.
         /// </summary>
-        public static readonly  IPPort    DefaultHTTPUploadPort = IPPort.Parse(8363);
+        public static readonly  IPPort    DefaultHTTPUploadPort   = IPPort.Parse(8363);
 
         /// <summary>
         /// The largest file taken, unless another size is given: 100 MiB.
         /// </summary>
-        public const            Int64     DefaultMaxFileSize    = 100L * 1024 * 1024;
+        public const            Int64     DefaultMaxFileSize      = 100L * 1024 * 1024;
 
         /// <summary>
         /// The largest file that can be taken at all: the largest a file can be.
@@ -88,7 +129,17 @@ namespace cloud.charging.open.LogServer
         /// memory, so Hermod's limit of a request body streamed - 64 bits - is the
         /// only one, and not that of a body held in memory.
         /// </summary>
-        public const            Int64     LargestMaxFileSize    = Int64.MaxValue;
+        public const            Int64     LargestMaxFileSize      = Int64.MaxValue;
+
+        /// <summary>
+        /// The longest retention window that may be asked for, in days: 100 years.
+        /// </summary>
+        public const            Int32     LongestRetentionDays    = 36_500;
+
+        /// <summary>
+        /// The highest per-minute upload rate limit that may be configured.
+        /// </summary>
+        public const            Int32     LargestUploadsPerMinute = 100_000;
 
         /// <summary>
         /// How long one HTTP upload may take from its first byte to its last,
@@ -106,7 +157,32 @@ namespace cloud.charging.open.LogServer
         /// The listener of the node's certificate store a TLS server identity
         /// may be told it is shown on to be shown on the upload port.
         /// </summary>
-        public const            String    UploadListener        = "upload";
+        public const            String    UploadListener          = "upload";
+
+        /// <summary>
+        /// Every key the "logServer" section understands.
+        /// </summary>
+        public static readonly  IReadOnlySet<String>  KnownKeys  = new HashSet<String>(StringComparer.Ordinal) {
+                                                                       "directory",
+                                                                       "http",
+                                                                       "httpListen",
+                                                                       "httpPort",
+                                                                       "tls",
+                                                                       "clientCertificates",
+                                                                       "publicURL",
+                                                                       "httpUploadTimeout",
+                                                                       "anonymousHTTP",
+                                                                       "sftp",
+                                                                       "maxFileSize",
+                                                                       "maxTotalSize",
+                                                                       "maxUploads",
+                                                                       "maxStationSize",
+                                                                       "maxUploadsPerStation",
+                                                                       "retentionDays",
+                                                                       "minFreeSpace",
+                                                                       "maxUploadsPerMinute",
+                                                                       "evictOldest"
+                                                                   };
 
         #endregion
 
@@ -116,23 +192,23 @@ namespace cloud.charging.open.LogServer
         /// Where the uploads are kept: one directory a charging station, and
         /// the index of every upload beside them.
         /// </summary>
-        public String      Directory       { get; init; } = DefaultDirectory;
+        public String                Directory             { get; init; } = DefaultDirectory;
 
         /// <summary>
         /// Whether files are taken by HTTP PUT.
         /// </summary>
-        public Boolean     HTTP            { get; init; } = true;
+        public Boolean               HTTP                  { get; init; } = true;
 
         /// <summary>
         /// The address HTTP uploads are taken on: every address of both
         /// families by default.
         /// </summary>
-        public IPAddress  HTTPListen      { get; init; } = IPvXAddress.Any;
+        public IPAddress             HTTPListen            { get; init; } = IPvXAddress.Any;
 
         /// <summary>
         /// The TCP port HTTP uploads are taken on.
         /// </summary>
-        public IPPort      HTTPPort        { get; init; } = DefaultHTTPUploadPort;
+        public IPPort                HTTPPort              { get; init; } = DefaultHTTPUploadPort;
 
         /// <summary>
         /// Whether the upload port speaks TLS, and with which certificate - its
@@ -141,7 +217,14 @@ namespace cloud.charging.open.LogServer
         /// listener; or a pair of PEM files somebody else keeps up to date. Null
         /// for plain HTTP.
         /// </summary>
-        public WebTLSConfiguration?  TLS   { get; init; }
+        public WebTLSConfiguration?      TLS                   { get; init; }
+
+        /// <summary>
+        /// Whether the upload port asks for or requires TLS client certificates
+        /// chaining to a <c>clientRoot</c> trust anchor of the node's
+        /// certificate store.
+        /// </summary>
+        public UploadClientCertificates  ClientCertificates    { get; init; } = UploadClientCertificates.Off;
 
         /// <summary>
         /// The root of the upload port as charging stations reach it - a name
@@ -149,12 +232,12 @@ namespace cloud.charging.open.LogServer
         /// "https" - which the banner, the command line and the web interface
         /// say. Null where it is to be guessed from where the port listens.
         /// </summary>
-        public Uri?        PublicURL       { get; init; }
+        public Uri?                  PublicURL             { get; init; }
 
         /// <summary>
         /// How long one HTTP upload may take from its first byte to its last.
         /// </summary>
-        public TimeSpan    HTTPUploadTimeout  { get; init; } = DefaultHTTPUploadTimeout;
+        public TimeSpan              HTTPUploadTimeout     { get; init; } = DefaultHTTPUploadTimeout;
 
         /// <summary>
         /// Whether an HTTP upload without credentials is taken as well -
@@ -162,17 +245,65 @@ namespace cloud.charging.open.LogServer
         /// part of its path says. Off by default: whoever can reach the port
         /// could otherwise fill the disk.
         /// </summary>
-        public Boolean     AnonymousHTTP   { get; init; } = false;
+        public Boolean               AnonymousHTTP         { get; init; } = false;
 
         /// <summary>
         /// Whether files are taken over SFTP, on the node's SSH server.
         /// </summary>
-        public Boolean     SFTP            { get; init; } = true;
+        public Boolean               SFTP                  { get; init; } = true;
 
         /// <summary>
         /// The largest file taken, in bytes.
         /// </summary>
-        public Int64       MaxFileSize     { get; init; } = DefaultMaxFileSize;
+        public Int64                 MaxFileSize           { get; init; } = DefaultMaxFileSize;
+
+        /// <summary>
+        /// The most bytes kept across every upload in the store, or null for
+        /// no total byte limit.
+        /// </summary>
+        public Int64?                MaxTotalSize          { get; init; }
+
+        /// <summary>
+        /// The most uploads kept in the store in all, or null for no count limit.
+        /// </summary>
+        public Int32?                MaxUploads            { get; init; }
+
+        /// <summary>
+        /// The most bytes kept for a single charging station, or null for no
+        /// per-station byte limit.
+        /// </summary>
+        public Int64?                MaxStationSize        { get; init; }
+
+        /// <summary>
+        /// The most uploads kept for a single charging station, or null for no
+        /// per-station count limit.
+        /// </summary>
+        public Int32?                MaxUploadsPerStation  { get; init; }
+
+        /// <summary>
+        /// How many days an upload is kept before it expires and is taken away
+        /// automatically, or null to keep uploads until somebody removes them.
+        /// </summary>
+        public Int32?                RetentionDays         { get; init; }
+
+        /// <summary>
+        /// The least free space, in bytes, that must remain on the volume of
+        /// the uploads after an upload is kept, or null for no free-space floor.
+        /// </summary>
+        public Int64?                MinFreeSpace          { get; init; }
+
+        /// <summary>
+        /// The most uploads one uploader (or one remote IP address for
+        /// anonymous HTTP uploads) may send within a minute, or null for no
+        /// per-minute rate limit.
+        /// </summary>
+        public Int32?                MaxUploadsPerMinute   { get; init; }
+
+        /// <summary>
+        /// Whether reaching a storage quota evicts the oldest upload(s) to make
+        /// room for the new one, rather than refusing the new upload.
+        /// </summary>
+        public Boolean               EvictOldest           { get; init; } = false;
 
         #endregion
 
@@ -221,12 +352,13 @@ namespace cloud.charging.open.LogServer
 
             #endregion
 
-            #region http / anonymousHTTP / sftp
+            #region http / anonymousHTTP / sftp / evictOldest
 
             foreach (var (key, set) in new (String, Func<LogServerSettings, Boolean, LogServerSettings>)[] {
                                            ("http",           (s, value) => s with { HTTP          = value }),
                                            ("anonymousHTTP",  (s, value) => s with { AnonymousHTTP = value }),
-                                           ("sftp",           (s, value) => s with { SFTP          = value })
+                                           ("sftp",           (s, value) => s with { SFTP          = value }),
+                                           ("evictOldest",    (s, value) => s with { EvictOldest   = value })
                                        })
             {
 
@@ -315,6 +447,34 @@ namespace cloud.charging.open.LogServer
 
             #endregion
 
+            #region clientCertificates
+
+            if (json["clientCertificates"] is JToken clientCertToken && clientCertToken.Type != JTokenType.Null)
+            {
+
+                if (clientCertToken.Type == JTokenType.Boolean)
+                {
+                    settings = settings with {
+                                   ClientCertificates = clientCertToken.Value<Boolean>()
+                                                            ? UploadClientCertificates.Require
+                                                            : UploadClientCertificates.Off
+                               };
+                }
+                else if (clientCertToken.Type == JTokenType.String &&
+                         TryParseClientCertificates(clientCertToken.Value<String>(), out var clientCertMode))
+                {
+                    settings = settings with { ClientCertificates = clientCertMode };
+                }
+                else
+                {
+                    Error = $"\"clientCertificates\" of the \"{SectionName}\" section is none of \"off\", \"allow\", \"require\" (or false/true): '{clientCertToken}'.";
+                    return false;
+                }
+
+            }
+
+            #endregion
+
             #region publicURL
 
             if (json["publicURL"] is JToken urlToken && urlToken.Type != JTokenType.Null)
@@ -357,7 +517,7 @@ namespace cloud.charging.open.LogServer
 
             #endregion
 
-            #region maxFileSize
+            #region maxFileSize / maxTotalSize / maxStationSize / minFreeSpace
 
             if (json["maxFileSize"] is JToken sizeToken && sizeToken.Type != JTokenType.Null)
             {
@@ -370,6 +530,54 @@ namespace cloud.charging.open.LogServer
                 }
 
                 settings = settings with { MaxFileSize = sizeToken.Value<Int64>() };
+
+            }
+
+            foreach (var (key, set) in new (String, Func<LogServerSettings, Int64, LogServerSettings>)[] {
+                                           ("maxTotalSize",    (s, value) => s with { MaxTotalSize   = value }),
+                                           ("maxStationSize",  (s, value) => s with { MaxStationSize = value }),
+                                           ("minFreeSpace",    (s, value) => s with { MinFreeSpace   = value })
+                                       })
+            {
+
+                if (json[key] is not JToken token || token.Type == JTokenType.Null)
+                    continue;
+
+                if (token.Type != JTokenType.Integer ||
+                    token.Value<Int64>() is < 1 or > LargestMaxFileSize)
+                {
+                    Error = $"\"{key}\" of the \"{SectionName}\" section is no number of bytes between 1 and {LargestMaxFileSize}: '{token}'.";
+                    return false;
+                }
+
+                settings = set(settings, token.Value<Int64>());
+
+            }
+
+            #endregion
+
+            #region maxUploads / maxUploadsPerStation / retentionDays / maxUploadsPerMinute
+
+            foreach (var (key, largest, set) in new (String, Int32, Func<LogServerSettings, Int32, LogServerSettings>)[] {
+                                                    ("maxUploads",            Int32.MaxValue,           (s, value) => s with { MaxUploads           = value }),
+                                                    ("maxUploadsPerStation",  Int32.MaxValue,           (s, value) => s with { MaxUploadsPerStation = value }),
+                                                    ("retentionDays",         LongestRetentionDays,     (s, value) => s with { RetentionDays        = value }),
+                                                    ("maxUploadsPerMinute",   LargestUploadsPerMinute,  (s, value) => s with { MaxUploadsPerMinute  = value })
+                                                })
+            {
+
+                if (json[key] is not JToken token || token.Type == JTokenType.Null)
+                    continue;
+
+                if (token.Type != JTokenType.Integer ||
+                    token.Value<Int64>() < 1 ||
+                    token.Value<Int64>() > largest)
+                {
+                    Error = $"\"{key}\" of the \"{SectionName}\" section is no whole number between 1 and {largest}: '{token}'.";
+                    return false;
+                }
+
+                settings = set(settings, token.Value<Int32>());
 
             }
 
@@ -388,7 +596,7 @@ namespace cloud.charging.open.LogServer
         /// An IPv4 or IPv6 address, or "any" for every address of both families.
         /// </summary>
         public static Boolean TryParseListen(String?                              Text,
-                                             [NotNullWhen(true)] out IPAddress? Address)
+                                             [NotNullWhen(true)] out IPAddress?  Address)
         {
 
             Address = null;
@@ -461,6 +669,47 @@ namespace cloud.charging.open.LogServer
                    ? "any"
                    : Address.ToString();
 
+        /// <summary>
+        /// The client-certificate mode as the section writes it: "off",
+        /// "allow" or "require".
+        /// </summary>
+        public static String TextOf(UploadClientCertificates Mode)
+
+            => Mode switch {
+                   UploadClientCertificates.Allow    => "allow",
+                   UploadClientCertificates.Require  => "require",
+                   _                                 => "off"
+               };
+
+        /// <summary>
+        /// Parse "off", "allow" or "require".
+        /// </summary>
+        public static Boolean TryParseClientCertificates(String? Text, out UploadClientCertificates Mode)
+        {
+
+            switch (Text?.Trim().ToLowerInvariant())
+            {
+
+                case "off":
+                    Mode = UploadClientCertificates.Off;
+                    return true;
+
+                case "allow":
+                    Mode = UploadClientCertificates.Allow;
+                    return true;
+
+                case "require":
+                    Mode = UploadClientCertificates.Require;
+                    return true;
+
+                default:
+                    Mode = UploadClientCertificates.Off;
+                    return false;
+
+            }
+
+        }
+
         #endregion
 
         #region ToJSON()
@@ -471,16 +720,25 @@ namespace cloud.charging.open.LogServer
         public JObject ToJSON()
 
             => new (
-                   new JProperty("directory",          Directory),
-                   new JProperty("http",               HTTP),
-                   new JProperty("httpListen",         TextOf(HTTPListen)),
-                   new JProperty("httpPort",           HTTPPort.ToUInt16()),
-                   new JProperty("tls",                TLS?.ToJSON()),
-                   new JProperty("publicURL",          PublicURL?.ToString()),
-                   new JProperty("httpUploadTimeout",  (Int64) HTTPUploadTimeout.TotalSeconds),
-                   new JProperty("anonymousHTTP",      AnonymousHTTP),
-                   new JProperty("sftp",               SFTP),
-                   new JProperty("maxFileSize",        MaxFileSize)
+                   new JProperty("directory",             Directory),
+                   new JProperty("http",                  HTTP),
+                   new JProperty("httpListen",            TextOf(HTTPListen)),
+                   new JProperty("httpPort",              HTTPPort.ToUInt16()),
+                   new JProperty("tls",                   TLS?.ToJSON()),
+                   new JProperty("clientCertificates",    TextOf(ClientCertificates)),
+                   new JProperty("publicURL",             PublicURL?.ToString()),
+                   new JProperty("httpUploadTimeout",     (Int64) HTTPUploadTimeout.TotalSeconds),
+                   new JProperty("anonymousHTTP",         AnonymousHTTP),
+                   new JProperty("sftp",                  SFTP),
+                   new JProperty("maxFileSize",           MaxFileSize),
+                   new JProperty("maxTotalSize",          MaxTotalSize),
+                   new JProperty("maxUploads",            MaxUploads),
+                   new JProperty("maxStationSize",        MaxStationSize),
+                   new JProperty("maxUploadsPerStation",  MaxUploadsPerStation),
+                   new JProperty("retentionDays",         RetentionDays),
+                   new JProperty("minFreeSpace",          MinFreeSpace),
+                   new JProperty("maxUploadsPerMinute",   MaxUploadsPerMinute),
+                   new JProperty("evictOldest",           EvictOldest)
                );
 
         #endregion

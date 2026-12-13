@@ -19,13 +19,21 @@
 
 using System.Text;
 using System.Buffers;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
+using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Hermod.TCP;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.WWCP.Node.Web;
+using cloud.charging.open.protocols.WWCP.Node.Logins;
+using cloud.charging.open.protocols.WWCP.Node.Certificates;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
 
 #endregion
@@ -47,8 +55,8 @@ namespace cloud.charging.open.LogServer
     /// <c>http://CS001:password@logs.example.org:8363/CS001/</c>.
     /// </para>
     /// <para>
-    /// The body is written to the disk as it arrives, and never held in
-    /// memory: an upload costs one buffer, however large the file.
+    /// The body is written to the disk and hashed as it arrives, and never held
+    /// in memory: an upload costs one buffer, however large the file.
     /// </para>
     /// <para>
     /// Signed in with HTTP Basic Auth - or an API key, or a session - as an
@@ -121,18 +129,230 @@ namespace cloud.charging.open.LogServer
 
         #endregion
 
+        #region (private) ValidateUploadClientCertificate(...)
+
+        /// <summary>
+        /// Validate a TLS client certificate presented on the upload port
+        /// against the node's active <see cref="CertificateKind.ClientRoot"/>
+        /// trust anchors usable for <see cref="LogServerSettings.UploadListener"/>.
+        /// </summary>
+        private TLSValidationResult ValidateUploadClientCertificate(Object             Sender,
+                                                                    X509Certificate2?  Certificate,
+                                                                    X509Chain?         Chain,
+                                                                    ITCPServer         Server,
+                                                                    SslPolicyErrors    PolicyErrors)
+        {
+
+            var mode = Settings.ClientCertificates;
+
+            if (mode == UploadClientCertificates.Off)
+                return TLSValidationResult.Success();
+
+            if (Certificate is null)
+            {
+
+                if (mode == UploadClientCertificates.Allow)
+                    return TLSValidationResult.Success();
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning("A TLS connection to the upload port was refused: no client certificate was presented (\"clientCertificates\": \"require\").",
+                            "logserver", "uploads", "http", "tls", "auth");
+
+                return TLSValidationResult.Failed("A TLS client certificate is required on this upload port.");
+
+            }
+
+            if (Certificate.Extensions.OfType<X509BasicConstraintsExtension>().Any(ext => ext.CertificateAuthority))
+            {
+                return RefuseHandshake(Certificate.Subject, "a CA certificate cannot authenticate an uploader");
+            }
+
+            var extendedKeyUsage = Certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
+
+            if (extendedKeyUsage is { EnhancedKeyUsages.Count: > 0 } &&
+                !extendedKeyUsage.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == ClientTrustStore.ClientAuthenticationOID))
+            {
+                return RefuseHandshake(Certificate.Subject, "the certificate lists extended key usages, and client authentication (1.3.6.1.5.5.7.3.2) is not among them");
+            }
+
+            var commonName = CertificateEntry.CommonNameOf(Certificate)?.Trim();
+
+            if (String.IsNullOrEmpty(commonName))
+                return RefuseHandshake(Certificate.Subject, "the client certificate carries no Common Name (CN)");
+
+            var loadedAnchors        = new List<(X509Certificate2 Certificate, String Thumbprint, String Label)>();
+            var loadedIntermediates  = new List<X509Certificate2>();
+
+            try
+            {
+
+                foreach (var entry in Certificates.UsableFor(CertificateKind.ClientRoot, CertificateUsage.Parse(LogServerSettings.UploadListener)))
+                    if (Certificates.TryLoad(entry, out var root, out _))
+                        loadedAnchors.Add((root, entry.Thumbprint, entry.Label));
+
+                if (loadedAnchors.Count == 0)
+                    return RefuseHandshake(Certificate.Subject, "no usable client root certificate is configured in the certificate store");
+
+                foreach (var entry in Certificates.UsableByKind(CertificateKind.TLSIntermediate))
+                    if (Certificates.TryLoad(entry, out var intermediate, out _))
+                        loadedIntermediates.Add(intermediate);
+
+                using var x509Chain = new X509Chain();
+
+                x509Chain.ChainPolicy.TrustMode                    = X509ChainTrustMode.CustomRootTrust;
+                x509Chain.ChainPolicy.RevocationMode               = X509RevocationMode.NoCheck;
+                x509Chain.ChainPolicy.RevocationFlag               = X509RevocationFlag.ExcludeRoot;
+                x509Chain.ChainPolicy.DisableCertificateDownloads  = true;
+                x509Chain.ChainPolicy.VerificationTime             = TimeProvider.GetUtcNow().UtcDateTime;
+                x509Chain.ChainPolicy.VerificationTimeIgnored      = false;
+
+                foreach (var anchor in loadedAnchors)
+                    x509Chain.ChainPolicy.CustomTrustStore.Add(anchor.Certificate);
+
+                foreach (var intermediate in loadedIntermediates)
+                    x509Chain.ChainPolicy.ExtraStore.Add(intermediate);
+
+                if (Chain is not null)
+                {
+                    x509Chain.ChainPolicy.ExtraStore.AddRange(Chain.ChainPolicy.ExtraStore);
+                    foreach (var element in Chain.ChainElements)
+                        if (element.Certificate.Thumbprint != Certificate.Thumbprint)
+                            x509Chain.ChainPolicy.ExtraStore.Add(element.Certificate);
+                }
+
+                Boolean built;
+
+                try
+                {
+                    built = x509Chain.Build(Certificate);
+                }
+                catch (Exception problem)
+                {
+                    return RefuseHandshake(Certificate.Subject, $"the certificate chain could not be built: {problem.Message}");
+                }
+
+                // An issuing sub-CA registered as a clientRoot (MayBeIssuingCA)
+                // may report PartialChain on Windows when its parent root is
+                // absent from CustomTrustStore, even though the chain terminated
+                // at an explicitly trusted clientRoot anchor with no other error.
+                if (!built &&
+                    x509Chain.ChainElements.Count > 1 &&
+                    x509Chain.ChainStatus.All(status => status.Status is X509ChainStatusFlags.NoError
+                                                                      or X509ChainStatusFlags.PartialChain))
+                {
+                    var topThumbprint = CertificateEntry.ThumbprintOf(x509Chain.ChainElements[^1].Certificate);
+                    if (loadedAnchors.Any(anchor => String.Equals(anchor.Thumbprint, topThumbprint, StringComparison.OrdinalIgnoreCase)))
+                        built = true;
+                }
+
+                if (!built || x509Chain.ChainElements.Count == 0)
+                {
+                    var why = x509Chain.ChainStatus.Length > 0
+                                  ? String.Join("; ", x509Chain.ChainStatus.Select(status => status.StatusInformation.Trim()).Where(s => s.Length > 0).Distinct())
+                                  : "it does not chain to a trusted client root";
+                    return RefuseHandshake(Certificate.Subject, why);
+                }
+
+                var endThumbprint = CertificateEntry.ThumbprintOf(x509Chain.ChainElements[^1].Certificate);
+                var matchedAnchor = loadedAnchors.FirstOrDefault(anchor => String.Equals(anchor.Thumbprint, endThumbprint, StringComparison.OrdinalIgnoreCase));
+
+                if (matchedAnchor.Certificate is null)
+                    return RefuseHandshake(Certificate.Subject, "it leads to a certificate authority that is not accepted for uploads");
+
+                Log.Debug($"The upload client certificate of '{commonName}' ({Certificate.Subject}) was accepted through '{matchedAnchor.Label}'.",
+                          "logserver", "uploads", "http", "tls", "auth");
+
+                return TLSValidationResult.Success();
+
+            }
+            finally
+            {
+                foreach (var anchor in loadedAnchors)
+                    anchor.Certificate.Dispose();
+                foreach (var intermediate in loadedIntermediates)
+                    intermediate.Dispose();
+            }
+
+
+            TLSValidationResult RefuseHandshake(String Subject, String Reason)
+            {
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning($"The upload client certificate of '{Subject}' was refused: {Reason}.",
+                            "logserver", "uploads", "http", "tls", "auth");
+
+                return TLSValidationResult.Failed(Reason);
+
+            }
+
+        }
+
+        #endregion
+
         #region (private) PutUpload(Request)
 
         private Task<HTTPResponse> PutUpload(HTTPRequest Request)
         {
 
-            var from = RemoteOf(Request);
+            var settings  = Settings;
+            var from      = RemoteOf(Request);
+
+            if (!settings.HTTP)
+            {
+                Interlocked.Increment(ref httpUploadsRefused);
+                return Task.FromResult(Answer(Request, HTTPStatusCode.ServiceUnavailable, "HTTP uploads are currently switched off."));
+            }
 
             #region Who uploads
 
             String uploader;
 
-            if (ExtAPI.TryGetHTTPUser(Request, out var user) && user is not null)
+            if (settings.ClientCertificates != UploadClientCertificates.Off &&
+                Request.ClientCertificate is X509Certificate2 clientCert)
+            {
+
+                var cn = CertificateEntry.CommonNameOf(clientCert)?.Trim() ?? "";
+
+                if (cn.Length is 0 or > 200 || cn.Any(Char.IsControl))
+                {
+                    Interlocked.Increment(ref httpUploadsRefused);
+                    return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, "The client certificate carries no usable Common Name (CN)."));
+                }
+
+                if (User_Id.TryParse(cn, out var certUserId) &&
+                    ExtAPI.TryGetUser(certUserId, out var certUser) &&
+                    certUser is not null &&
+                    (certUser.IsDisabled || !IsAllowed(certUser, [ Permission.Run(LogServerAccess.Upload) ])))
+                {
+
+                    Interlocked.Increment(ref httpUploadsRefused);
+
+                    Log.Warning($"'{certUser.Id}' was refused an mTLS HTTP upload to {Request.Path} from {from}: the account is disabled or not in the {LogServerAccess.Uploader.Name} role.",
+                                "logserver", "uploads", "http", "tls", "auth");
+
+                    return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, $"'{certUser.Id}' may not upload: the account is disabled or not in the {LogServerAccess.Uploader.Name} role."));
+
+                }
+
+                uploader = cn;
+
+            }
+
+            else if (settings.ClientCertificates == UploadClientCertificates.Require)
+            {
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning($"An HTTP upload to {Request.Path} from {from} was refused: a TLS client certificate is required.",
+                            "logserver", "uploads", "http", "tls", "auth");
+
+                return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, "A valid TLS client certificate is required on this upload port."));
+
+            }
+
+            else if (ExtAPI.TryGetHTTPUser(Request, out var user) && user is not null)
             {
 
                 if (!IsAllowed(user, [ Permission.Run(LogServerAccess.Upload) ]))
@@ -151,7 +371,7 @@ namespace cloud.charging.open.LogServer
 
             }
 
-            else if (Request.Authorization is null && Settings.AnonymousHTTP)
+            else if (Request.Authorization is null && settings.AnonymousHTTP)
                 uploader = AnonymousUploader;
 
             else
@@ -195,33 +415,99 @@ namespace cloud.charging.open.LogServer
                 return Task.FromResult(Answer(Request, HTTPStatusCode.BadRequest, $"'{fileName}' is no name a file can have."));
             }
 
-            if (chargingStation.Length > 200 || chargingStation.Any(Char.IsControl))
+            if (!IsValidChargingStationName(chargingStation))
             {
                 Interlocked.Increment(ref httpUploadsRefused);
                 return Task.FromResult(Answer(Request, HTTPStatusCode.BadRequest, "That is no name of a charging station."));
             }
 
+            if (WhyMayNotUploadForStation(uploader, chargingStation) is String stationRefusal)
+            {
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning($"'{uploader}' was refused an HTTP upload for '{chargingStation}' ({Request.Path}) from {from}: {stationRefusal}",
+                            "logserver", "uploads", "http", "auth", "security");
+
+                return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, stationRefusal));
+
+            }
+
             #endregion
 
-            return Receive(Request, uploader, chargingStation, fileName, from);
+            #region Rate limit and pre-flight storage quota
+
+            var rateKey = uploader == AnonymousUploader
+                              ? $"ip:{HostOf(from)}"
+                              : $"user:{uploader}";
+
+            if (!TryAllowUploadRate(rateKey, out var rateRefusal))
+            {
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning($"An HTTP upload of '{fileName}' by '{uploader}' from {from} was refused: {rateRefusal}",
+                            "logserver", "uploads", "http");
+
+                return Task.FromResult(
+                           new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode  = HTTPStatusCode.TooManyRequests,
+                               ContentType     = HTTPContentType.Application.JSON_UTF8,
+                               Content         = Encoding.UTF8.GetBytes(new JObject(new JProperty("error", rateRefusal)).ToString(Formatting.None)),
+                               CacheControl    = "no-store",
+                               Connection      = ConnectionType.Close
+                           }.
+                           Set("Retry-After", "60").
+                           AsImmutable
+                       );
+
+            }
+
+            if (Request.ContentLength is UInt64 declaredLength &&
+                declaredLength > 0 &&
+                declaredLength <= (UInt64) settings.MaxFileSize &&
+                !Uploads.CanAccept(chargingStation, (Int64) declaredLength, FileAlreadyOnVolume: false, out var quotaRefusal))
+            {
+
+                Interlocked.Increment(ref httpUploadsRefused);
+
+                Log.Warning($"An HTTP upload of '{fileName}' by '{uploader}' from {from} was refused: {quotaRefusal}",
+                            "logserver", "uploads", "http");
+
+                return Task.FromResult(
+                           new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode  = HTTPStatusCode.InsufficientStorage,
+                               ContentType     = HTTPContentType.Application.JSON_UTF8,
+                               Content         = Encoding.UTF8.GetBytes(new JObject(new JProperty("error", quotaRefusal)).ToString(Formatting.None)),
+                               CacheControl    = "no-store",
+                               Connection      = ConnectionType.Close
+                           }.AsImmutable
+                       );
+
+            }
+
+            #endregion
+
+            return Receive(Request, settings, uploader, chargingStation, fileName, from);
 
         }
 
         #endregion
 
-        #region (private) Receive(Request, Uploader, ChargingStation, FileName, From)
+        #region (private) Receive(Request, SettingsSnapshot, Uploader, ChargingStation, FileName, From)
 
         /// <summary>
-        /// The body of the PUT written to the disk as it arrives - never held in
-        /// memory, however large - and, once its last byte is there, moved into
-        /// the store. A body that breaks off, is too large or takes too long
-        /// leaves nothing behind.
+        /// The body of the PUT written to the disk and hashed with SHA-256 as
+        /// it arrives - never held in memory, however large - and, once its
+        /// last byte is there, moved into the store. A body that breaks off,
+        /// is too large, exceeds a quota or takes too long leaves nothing behind.
         /// </summary>
-        private async Task<HTTPResponse> Receive(HTTPRequest  Request,
-                                                 String       Uploader,
-                                                 String       ChargingStation,
-                                                 String       FileName,
-                                                 String       From)
+        private async Task<HTTPResponse> Receive(HTTPRequest        Request,
+                                                 LogServerSettings  SettingsSnapshot,
+                                                 String             Uploader,
+                                                 String             ChargingStation,
+                                                 String             FileName,
+                                                 String             From)
         {
 
             // No body stream: no Content-Length but 0, and no chunks.
@@ -239,10 +525,12 @@ namespace cloud.charging.open.LogServer
             var size    = 0L;
             var buffer  = ArrayPool<Byte>.Shared.Rent(StreamBufferSize);
 
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
             try
             {
 
-                #region Write it to the disk as it arrives
+                #region Write it to the disk and hash it as it arrives
 
                 try
                 {
@@ -264,8 +552,10 @@ namespace cloud.charging.open.LogServer
                         // Hermod counts as well - a Content-Length too large is
                         // refused before the first byte, chunks as they come -
                         // but what is kept is this log server's to limit.
-                        if (size > Settings.MaxFileSize)
-                            throw new HTTPBodyTooLargeException((UInt64) size, (UInt64) Settings.MaxFileSize);
+                        if (size > SettingsSnapshot.MaxFileSize)
+                            throw new HTTPBodyTooLargeException((UInt64) size, (UInt64) SettingsSnapshot.MaxFileSize);
+
+                        hash.AppendData(buffer.AsSpan(0, read));
 
                         await file.WriteAsync(buffer.AsMemory(0, read), Request.CancellationToken);
 
@@ -275,19 +565,19 @@ namespace cloud.charging.open.LogServer
                 catch (HTTPBodyTooLargeException)
                 {
 
-                    Log.Warning($"An HTTP upload of '{FileName}' by '{Uploader}' from {From} was refused: it is larger than the {SizeOf(Settings.MaxFileSize)} this log server takes (\"maxFileSize\").",
+                    Log.Warning($"An HTTP upload of '{FileName}' by '{Uploader}' from {From} was refused: it is larger than the {SizeOf(SettingsSnapshot.MaxFileSize)} this log server takes (\"maxFileSize\").",
                                 "logserver", "uploads", "http");
 
-                    return Refused(HTTPStatusCode.RequestEntityTooLarge, $"The file is larger than the {SizeOf(Settings.MaxFileSize)} this log server takes.");
+                    return Refused(HTTPStatusCode.RequestEntityTooLarge, $"The file is larger than the {SizeOf(SettingsSnapshot.MaxFileSize)} this log server takes.");
 
                 }
                 catch (HTTPReadTimeoutException)
                 {
 
-                    Log.Warning($"An HTTP upload of '{FileName}' by '{Uploader}' from {From} was refused: it took longer than the {Settings.HTTPUploadTimeout} an upload may take (\"httpUploadTimeout\"); {SizeOf(size)} had arrived.",
+                    Log.Warning($"An HTTP upload of '{FileName}' by '{Uploader}' from {From} was refused: it took longer than the {SettingsSnapshot.HTTPUploadTimeout} an upload may take (\"httpUploadTimeout\"); {SizeOf(size)} had arrived.",
                                 "logserver", "uploads", "http");
 
-                    return Refused(HTTPStatusCode.RequestTimeout, $"The upload took longer than the {Settings.HTTPUploadTimeout} an upload may take; {SizeOf(size)} had arrived.");
+                    return Refused(HTTPStatusCode.RequestTimeout, $"The upload took longer than the {SettingsSnapshot.HTTPUploadTimeout} an upload may take; {SizeOf(size)} had arrived.");
 
                 }
                 catch (Exception problem) when (problem is HTTPIncompleteBodyException or HTTPInvalidChunkException or HTTPChunkMetadataTooLargeException or IOException or OperationCanceledException)
@@ -303,6 +593,8 @@ namespace cloud.charging.open.LogServer
                 if (size == 0)
                     return Refused(HTTPStatusCode.BadRequest, "The upload is empty: the body of the PUT is the file.");
 
+                var sha256 = Convert.ToHexStringLower(hash.GetHashAndReset());
+
                 #endregion
 
                 #region ...and into the store
@@ -317,7 +609,9 @@ namespace cloud.charging.open.LogServer
                                                   FileName,
                                                   From,
                                                   Request.ContentType?.ToString(),
-                                                  Request.UserAgent);
+                                                  Request.UserAgent,
+                                                  KnownSize:    size,
+                                                  KnownSHA256:  sha256);
 
                     Log.Notice($"'{Uploader}' uploaded '{upload.FileName}' of '{upload.ChargingStation}' by HTTP from {From}: {SizeOf(upload.Size)}, kept as upload {upload.Id}.",
                                "logserver", "uploads", "http");
@@ -328,6 +622,15 @@ namespace cloud.charging.open.LogServer
                                Content         = Encoding.UTF8.GetBytes(upload.ToJSON().ToString(Formatting.None)),
                                CacheControl    = "no-store"
                            }.AsImmutable;
+
+                }
+                catch (UploadQuotaExceededException quotaProblem)
+                {
+
+                    Log.Warning($"An HTTP upload of '{FileName}' by '{Uploader}' from {From} was refused: {quotaProblem.Message}",
+                                "logserver", "uploads", "http");
+
+                    return Refused(HTTPStatusCode.InsufficientStorage, quotaProblem.Message);
 
                 }
                 catch (Exception problem)
@@ -373,7 +676,7 @@ namespace cloud.charging.open.LogServer
 
         #endregion
 
-        #region (private) RemoteOf(Request)
+        #region (private) RemoteOf(Request) / HostOf(Remote)
 
         /// <summary>
         /// Who sent the request, as the node says it - behind a trusted proxy,
@@ -384,6 +687,20 @@ namespace cloud.charging.open.LogServer
         private String RemoteOf(HTTPRequest Request)
 
             => Unmapped(ClientOf(Request));
+
+        private static String HostOf(String Remote)
+        {
+
+            if (Remote.StartsWith('[') && Remote.IndexOf(']') is Int32 close and > 1)
+                return Remote[1..close];
+
+            var colon = Remote.LastIndexOf(':');
+
+            return colon > 0 && !Remote[..colon].Contains(':')
+                       ? Remote[..colon]
+                       : Remote;
+
+        }
 
         #endregion
 

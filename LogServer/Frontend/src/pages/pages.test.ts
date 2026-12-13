@@ -11,5 +11,5 @@ import { everyPageIn } from '@node/../test/pages.ts';
 
 
 everyPageIn(new URL('./', import.meta.url), {
-    withForms: [ 'uploaders.ts' ]
+    withForms: [ 'logServer.ts', 'uploaders.ts' ]
 });

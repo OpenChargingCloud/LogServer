@@ -92,6 +92,8 @@ export interface Upload {
 export interface UploadFilter {
     uploader?:         string;
     chargingStation?:  string;
+    /** Substring search across file name, station, uploader, SHA-256, IP, protocol or #id. */
+    search?:           string;
     /** ISO 8601: at or after. */
     since?:            string;
     /** ISO 8601: before. */
@@ -113,6 +115,42 @@ export interface Uploads {
     chargingStations:  string[];
 }
 
+/** What kind of file an upload turns out to be on inspection. */
+export type UploadKind = 'zip' | 'tar.gz' | 'tar' | 'gzip' | 'text' | 'binary';
+
+/** One file inside an uploaded archive (.zip, .tar, .tar.gz). */
+export interface ArchiveEntry {
+    path:             string;
+    size:             number;
+    compressedSize?:  number;
+    modified?:        string;
+}
+
+/** What GET /logServer/uploads/{id}/inspect answers. */
+export interface UploadInspection {
+    id:                number;
+    fileName:          string;
+    size:              number;
+    kind:              UploadKind;
+    entries:           ArchiveEntry[];
+    entriesTruncated:  boolean;
+}
+
+/** Which end of a large log file a preview asks for. */
+export type PreviewMode = 'head' | 'tail';
+
+/** What GET /logServer/uploads/{id}/preview answers. */
+export interface UploadPreview {
+    id:          number;
+    name:        string;
+    binary:      boolean;
+    totalSize:   number;
+    shownBytes:  number;
+    truncated:   boolean;
+    mode:        PreviewMode;
+    text:        string | null;
+}
+
 /** The certificate the upload port shows - its own, not the web interface's. */
 export interface UploadPortCertificate {
     /** "store", or "files". */
@@ -129,64 +167,124 @@ export interface UploadPortCertificate {
     problem:      string | null;
 }
 
+/** How TLS client certificates are checked on the HTTP upload port. */
+export type UploadClientCertificateMode = 'off' | 'allow' | 'require';
+
 /** The port HTTP uploads are taken on. */
 export interface UploadPort {
-    listening:    boolean;
+    listening:            boolean;
     /** The root charging stations are told to upload below: "publicURL", or a guess. */
-    url:          string;
+    url:                  string;
     /** What "logServer.publicURL" says, or null where the URL is guessed. */
-    publicURL:    string | null;
+    publicURL:            string | null;
     /** Where the port listens: "http://any:8363/". */
-    listen:       string;
-    tls:          boolean;
-    certificate:  UploadPortCertificate | null;
+    listen:               string;
+    tls:                  boolean;
+    clientCertificates?:  UploadClientCertificateMode;
+    certificate:          UploadPortCertificate | null;
     /** How long one upload may take, in seconds. */
-    timeout:      number;
-    anonymous:    boolean;
-    refused:      number;
+    timeout:              number;
+    anonymous:            boolean;
+    refused:              number;
 }
 
 /** How the log server stands: GET /logServer. */
 export interface LogServerStatus {
     /** The directory the uploads are kept in. */
-    directory:         string;
+    directory:             string;
     /** The port HTTP uploads are taken on, or null where they are not. */
-    http:              UploadPort | null;
+    http:                  UploadPort | null;
     /** SFTP on the SSH server, or null where uploads are not taken over it. */
-    sftp:              { serving: boolean; port: number | null; path: string; passwords: boolean } | null;
+    sftp:                  { serving: boolean; port: number | null; path: string; passwords: boolean; refused?: number } | null;
     /** In bytes. */
-    maxFileSize:       number;
-    uploads:           number;
+    maxFileSize:           number;
+    maxTotalSize?:         number | null;
+    maxUploads?:           number | null;
+    maxStationSize?:       number | null;
+    maxUploadsPerStation?: number | null;
+    retentionDays?:        number | null;
+    minFreeSpace?:         number | null;
+    maxUploadsPerMinute?:  number | null;
+    evictOldest?:          boolean;
+    freeSpace?:            number | null;
+    uploads:               number;
     /** In bytes. */
-    totalSize:         number;
-    uploaders:         number;
-    chargingStations:  number;
-    latest:            Upload | null;
+    totalSize:             number;
+    evicted?:              number;
+    expired?:              number;
+    uploaders:             number;
+    chargingStations:      number;
+    latest:                Upload | null;
+    waitingForRestart?:    string[];
+    overriddenBySwitches?: string[];
 }
 
 /** The "logServer" section as it is in effect - the switches of this start included. */
 export interface LogServerSettings {
-    directory:      string;
-    http:           boolean;
-    httpListen:     string;
-    httpPort:       number;
+    directory:             string;
+    http:                  boolean;
+    httpListen:            string;
+    httpPort:              number;
     /** As the "web" section's "tls": { certificate: "store" | { fullchain, privateKey } }, or null for plain HTTP. */
-    tls:            { certificate?: string | { fullchain: string; privateKey?: string } } | null;
-    publicURL:      string | null;
+    tls:                   { certificate?: string | { fullchain: string; privateKey?: string } } | null;
+    clientCertificates?:   UploadClientCertificateMode;
+    publicURL:             string | null;
     /** In seconds. */
-    httpUploadTimeout: number;
-    anonymousHTTP:  boolean;
-    sftp:           boolean;
-    maxFileSize:    number;
+    httpUploadTimeout:     number;
+    anonymousHTTP:         boolean;
+    sftp:                  boolean;
+    maxFileSize:           number;
+    maxTotalSize:          number | null;
+    maxUploads:            number | null;
+    maxStationSize:        number | null;
+    maxUploadsPerStation:  number | null;
+    retentionDays:         number | null;
+    minFreeSpace:          number | null;
+    maxUploadsPerMinute:   number | null;
+    evictOldest:           boolean;
+}
+
+/** Fields sent to PUT /logServer/settings. */
+export type LogServerSettingsPatch = Partial<LogServerSettings>;
+
+/** What PUT /logServer/settings answers. */
+export interface LogServerSettingsUpdated {
+    said:                  string;
+    settings:              LogServerSettings;
+    configured:            LogServerSettings;
+    status:                LogServerStatus;
+    waitingForRestart:     string[];
+    overriddenBySwitches:  string[];
+}
+
+/** One authorized SSH public key of an uploader account. */
+export interface UploaderSSHKey {
+    fingerprint:  string;
+    algorithm:    string;
+    comment:      string;
+    label:        string | null;
+    created:      string;
+    createdBy:    string | null;
 }
 
 /** An account in the uploader role. */
 export interface Uploader {
-    id:          string;
-    name:        string;
-    disabled:    boolean;
-    uploads:     number;
-    lastUpload:  string | null;
+    id:               string;
+    name:             string;
+    disabled:         boolean;
+    anyStation?:      boolean;
+    allowedStations?: string[];
+    uploads:          number;
+    lastUpload:       string | null;
+    sshKeys?:         UploaderSSHKey[];
+}
+
+/** What POST /logServer/uploads/remove answers. */
+export interface BulkRemoveUploadsResult {
+    removed:     number;
+    freedBytes:  number;
+    ids:         number[];
+    said:        string;
 }
 
 /** What a change of the uploaders answers: what it said, the password where one was made - once - and the uploaders as they are now. */
@@ -199,7 +297,7 @@ export interface UploadersChanged {
 
 
 /** The query string of a filter: only what it says. */
-function queryOf(Filter: UploadFilter): string {
+function queryOf(Filter: Record<string, unknown>): string {
 
     const query = new URLSearchParams();
 
@@ -221,18 +319,60 @@ export const api = {
 
     logServer: {
 
-        status:          ()                      => request<LogServerStatus>   ('GET',  '/logServer'),
-        settings:        ()                      => request<LogServerSettings> ('GET',  '/logServer/settings'),
-        uploads:         (Filter: UploadFilter)  => request<Uploads>           ('GET',  '/logServer/uploads' + queryOf(Filter)),
-        removeUpload:    (Id: number)            => request<{ said: string }>  ('POST', `/logServer/uploads/${Id}/remove`, {}),
+        status:          ()                                    => request<LogServerStatus>          ('GET',  '/logServer'),
+        settings:        ()                                    => request<LogServerSettings>        ('GET',  '/logServer/settings'),
+        updateSettings:  (Patch: LogServerSettingsPatch)       => request<LogServerSettingsUpdated> ('PUT',  '/logServer/settings', Patch),
+        uploads:         (Filter: UploadFilter)                => request<Uploads>                  ('GET',  '/logServer/uploads' + queryOf({ ...Filter })),
+        inspectUpload:   (Id: number)                          => request<UploadInspection>         ('GET',  `/logServer/uploads/${Id}/inspect`),
+        previewUpload:   (Id:        number,
+                          Options?:  { entry?: string; mode?: PreviewMode; maxBytes?: number }) =>
+                                                                  request<UploadPreview>            ('GET',  `/logServer/uploads/${Id}/preview` + queryOf({ ...Options })),
+        removeUpload:    (Id: number)                          => request<{ said: string }>         ('POST', `/logServer/uploads/${Id}/remove`, {}),
+        removeUploads:   (Criteria: { ids?: number[]; chargingStation?: string; olderThanDays?: number }) =>
+                                                                  request<BulkRemoveUploadsResult>  ('POST', '/logServer/uploads/remove', Criteria),
 
         /** Where the file of an upload is: to save, or with Inline to read in the browser as text. */
         fileURL:         (Id: number, Inline = false) => apiURL(`/logServer/uploads/${Id}/file${Inline ? '?inline=true' : ''}`),
 
-        uploaders:       ()                          => request<Uploader[]>        ('GET',  '/logServer/uploaders'),
-        addUploader:     (Id: string, Name?: string) => request<UploadersChanged>  ('POST', '/logServer/uploaders', Name !== undefined && Name.length > 0 ? { id: Id, name: Name } : { id: Id }),
-        newPassword:     (Id: string)                => request<UploadersChanged>  ('POST', '/logServer/uploaders/password', { id: Id }),
-        removeUploader:  (Id: string)                => request<UploadersChanged>  ('POST', '/logServer/uploaders/remove', { id: Id })
+        /** Where a .zip bundle of several uploads is streamed from. */
+        archiveURL:      (Ids: number[]) => apiURL('/logServer/uploads/archive' + queryOf({ ids: Ids.join(',') })),
+
+        /** Where one file inside an uploaded archive is: to save, or with Inline to read in the browser as text. */
+        entryURL:        (Id: number, Path: string, Inline = false) =>
+                             apiURL(`/logServer/uploads/${Id}/entry` + queryOf({ path: Path, inline: Inline ? 'true' : undefined })),
+
+        uploaders:       () => request<Uploader[]>('GET', '/logServer/uploaders'),
+        addUploader:     (Id:       string,
+                          Name?:    string,
+                          SshKey?:  string,
+                          Options?: { anyStation?: boolean; allowedStations?: string[] }) => {
+                             const body: Record<string, unknown> = { id: Id };
+                             if (Name   !== undefined && Name.length   > 0) body.name   = Name;
+                             if (SshKey !== undefined && SshKey.length > 0) body.sshKey = SshKey;
+                             if (Options?.anyStation === true)
+                                 body.anyStation = true;
+                             else if (Options?.allowedStations !== undefined && Options.allowedStations.length > 0)
+                                 body.allowedStations = Options.allowedStations;
+                             return request<UploadersChanged>('POST', '/logServer/uploaders', body);
+                         },
+        setUploaderStations: (Id:       string,
+                              Options:  { anyStation: boolean; allowedStations?: string[] }) =>
+                                 request<UploadersChanged>('POST', '/logServer/uploaders/stations', {
+                                     id:              Id,
+                                     anyStation:      Options.anyStation,
+                                     allowedStations: Options.anyStation ? [] : (Options.allowedStations ?? [])
+                                 }),
+        newPassword:     (Id: string) => request<UploadersChanged>('POST', '/logServer/uploaders/password', { id: Id }),
+        disableUploader: (Id: string) => request<UploadersChanged>('POST', '/logServer/uploaders/disable',  { id: Id }),
+        enableUploader:  (Id: string) => request<UploadersChanged>('POST', '/logServer/uploaders/enable',   { id: Id }),
+        addUploaderSSHKey:    (Id: string, Key: string, Label?: string) => {
+                                  const body: Record<string, string> = { id: Id, key: Key };
+                                  if (Label !== undefined && Label.length > 0) body.label = Label;
+                                  return request<UploadersChanged>('POST', '/logServer/uploaders/sshKeys', body);
+                              },
+        removeUploaderSSHKey: (Id: string, Fingerprint: string) =>
+                                  request<UploadersChanged>('POST', '/logServer/uploaders/sshKeys/remove', { id: Id, fingerprint: Fingerprint }),
+        removeUploader:  (Id: string) => request<UploadersChanged>('POST', '/logServer/uploaders/remove', { id: Id })
 
     }
 

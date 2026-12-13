@@ -17,6 +17,7 @@
 
 #region Usings
 
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Sockets;
 
 using Newtonsoft.Json.Linq;
@@ -39,6 +40,33 @@ using cloud.charging.open.LogServer.CommandLine;
 
 namespace cloud.charging.open.LogServer
 {
+
+    /// <summary>
+    /// What a runtime update of the "logServer" section came to.
+    /// </summary>
+    public enum LogServerSettingsChangeOutcome
+    {
+
+        /// <summary>Saved and applied (with any bind-time keys waiting for the next start).</summary>
+        Changed,
+
+        /// <summary>The patch was invalid and nothing was written.</summary>
+        Refused,
+
+        /// <summary>The configuration file could not be written.</summary>
+        NotSaved
+
+    }
+
+
+    /// <summary>
+    /// The result of updating the "logServer" section at runtime.
+    /// </summary>
+    public sealed record LogServerSettingsChange(LogServerSettingsChangeOutcome  Outcome,
+                                                 String                          Said,
+                                                 IReadOnlyList<String>           WaitingForRestart        = null!,
+                                                 IReadOnlyList<String>           OverriddenByCommandLine  = null!);
+
 
     /// <summary>
     /// One log server for charging stations: a WWCP node that takes the log
@@ -134,7 +162,25 @@ namespace cloud.charging.open.LogServer
         /// </summary>
         public const                String    HTTPRoot          = "cloud.charging.open.LogServer.HTTPRoot.";
 
-        private Int64 httpUploadsRefused;
+        private readonly Lock                                      rateLock      = new ();
+        private readonly Dictionary<String, Queue<DateTimeOffset>> uploadRate    = new (StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim                             settingsLock  = new (1, 1);
+        private readonly Func<LogServerSettings, LogServerSettings>? commandLine;
+
+        private readonly String               startupDirectory;
+        private readonly IPAddress            startupHTTPListen;
+        private readonly IPPort               startupHTTPPort;
+        private readonly WebTLSConfiguration? startupTLS;
+        private readonly Boolean              startupHTTPEnabled;
+        private readonly Boolean              startupSFTPEnabled;
+
+        private volatile LogServerSettings    settings;
+        private volatile LogServerSettings    configuredSettings;
+
+        private Int64                     httpUploadsRefused;
+        private Int64                     sftpUploadsRefused;
+        private CancellationTokenSource?  maintenanceCancellation;
+        private Task?                     maintenanceLoop;
 
         #endregion
 
@@ -143,7 +189,15 @@ namespace cloud.charging.open.LogServer
         /// <summary>
         /// What the "logServer" section and the switches of this start said.
         /// </summary>
-        public LogServerSettings  Settings          { get; }
+        public LogServerSettings  Settings
+            => settings;
+
+        /// <summary>
+        /// What the "logServer" section in the configuration file says, before
+        /// the command-line switches of this start.
+        /// </summary>
+        public LogServerSettings  ConfiguredSettings
+            => configuredSettings;
 
         /// <summary>
         /// The uploads kept.
@@ -186,19 +240,32 @@ namespace cloud.charging.open.LogServer
         /// it listens on every address.
         /// </summary>
         public Uri                UploadURL
-            => Settings.PublicURL ?? new Uri($"{(UploadsOverHTTPS ? "https" : "http")}://{GuessedHost()}:{Settings.HTTPPort}/");
+            => Settings.PublicURL ?? new Uri($"{(UploadsOverHTTPS ? "https" : "http")}://{GuessedHost()}:{startupHTTPPort}/");
 
         /// <summary>
         /// Where the upload port listens, as a URL: "http://any:8363/".
         /// </summary>
         public String             UploadListenURL
-            => $"{(UploadsOverHTTPS ? "https" : "http")}://{LogServerSettings.TextOf(Settings.HTTPListen)}:{Settings.HTTPPort}/";
+            => $"{(UploadsOverHTTPS ? "https" : "http")}://{LogServerSettings.TextOf(startupHTTPListen)}:{startupHTTPPort}/";
 
         /// <summary>
         /// How many HTTP uploads were turned away since the start.
         /// </summary>
         public Int64              HTTPUploadsRefused
             => Interlocked.Read(ref httpUploadsRefused);
+
+        /// <summary>
+        /// How many SFTP uploads were turned away by quotas or rate limits
+        /// since the start.
+        /// </summary>
+        public Int64              SFTPUploadsRefused
+            => Interlocked.Read(ref sftpUploadsRefused);
+
+        /// <summary>
+        /// How often abandoned SFTP ".part" files and expired uploads are
+        /// swept while the log server runs.
+        /// </summary>
+        public TimeSpan           MaintenanceInterval { get; set; } = TimeSpan.FromMinutes(1);
 
         #endregion
 
@@ -227,26 +294,30 @@ namespace cloud.charging.open.LogServer
         /// <param name="SSH">What the program says about the SSH server; SFTP is served by default on a log server.</param>
         /// <param name="Web">What the program says of HTTPS and of the reverse proxies in front.</param>
         /// <param name="CommandLine">What the switches of this start say over the "logServer" section, or null for nothing.</param>
+        /// <param name="TimeProvider">What the time is; the system's clock by default.</param>
+        /// <param name="FreeSpace">How many free bytes remain on the volume of the uploads; the operating system's report by default.</param>
         public LogServerNode(IPAddress?                                    HTTPHostname       = null,
-                             IPPort?                                        HTTPPort           = null,
-                             HTTPServer?                                    HTTPServer         = null,
-                             HTTPPath?                                      BasePath           = null,
-                             HTTPPath?                                      HTTPRootPath       = null,
-                             HTTPExtAPI?                                    ExtAPI             = null,
-                             String?                                        AccountsPath       = null,
-                             WWCPConfigFile?                                ConfigFile         = null,
-                             DNSClient?                                     DNSClient          = null,
-                             NTSClient?                                     NTSClient          = null,
-                             IStaticContentSource?                          Frontend           = null,
-                             String?                                        CertificatesPath   = null,
-                             EventLog?                                      Log                = null,
-                             Boolean                                        LogToConsole       = true,
-                             LogLevel                                       ConsoleLogLevel    = LogLevel.Info,
-                             String?                                        LogPath            = null,
-                             Boolean                                        BridgeDebugLog     = true,
-                             SSHSettings?                                   SSH                = null,
-                             WebConfiguration?                              Web                = null,
-                             Func<LogServerSettings, LogServerSettings>?    CommandLine        = null)
+                             IPPort?                                       HTTPPort           = null,
+                             HTTPServer?                                   HTTPServer         = null,
+                             HTTPPath?                                     BasePath           = null,
+                             HTTPPath?                                     HTTPRootPath       = null,
+                             HTTPExtAPI?                                   ExtAPI             = null,
+                             String?                                       AccountsPath       = null,
+                             WWCPConfigFile?                               ConfigFile         = null,
+                             DNSClient?                                    DNSClient          = null,
+                             NTSClient?                                    NTSClient          = null,
+                             IStaticContentSource?                         Frontend           = null,
+                             String?                                       CertificatesPath   = null,
+                             EventLog?                                     Log                = null,
+                             Boolean                                       LogToConsole       = true,
+                             LogLevel                                      ConsoleLogLevel    = LogLevel.Info,
+                             String?                                       LogPath            = null,
+                             Boolean                                       BridgeDebugLog     = true,
+                             SSHSettings?                                  SSH                = null,
+                             WebConfiguration?                             Web                = null,
+                             Func<LogServerSettings, LogServerSettings>?   CommandLine        = null,
+                             TimeProvider?                                 TimeProvider       = null,
+                             Func<String, Int64?>?                         FreeSpace          = null)
 
             : base(Kind:                  LogServerKind,
                    Version:               typeof(LogServerNode).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
@@ -271,33 +342,49 @@ namespace cloud.charging.open.LogServer
                    ConsoleLogLevel:       ConsoleLogLevel,
                    LogPath:               LogPath,
                    BridgeDebugLog:        BridgeDebugLog,
-                   // Files over SFTP are what a log server is there for: on,
-                   // unless the "ssh" section says "sftp": false.
+                   // Files over SFTP are what a log server's program serves by
+                   // default (when SSHSettings are handed in), unless the "ssh"
+                   // section says "sftp": false; with SSH null, only the file
+                   // speaks, as WWCP_Node's conformance suite requires.
                    SSH:                   SSH is not null
                                               ? SSH with { SftpByDefault = true }
                                               : null,
-                   Web:                   Web)
+                   Web:                   Web,
+                   TimeProvider:          TimeProvider)
 
         {
 
             #region The "logServer" section, and what the switches say over it
 
-            if (!LogServerSettings.TryParse(ConfigurationDocument[LogServerSettings.SectionName], out var settings, out var settingsError))
+            if (!LogServerSettings.TryParse(ConfigurationDocument[LogServerSettings.SectionName], out var fileSettings, out var settingsError))
                 throw new InvalidOperationException($"'{this.ConfigFile.Path}': {settingsError} Repair or remove '{this.ConfigFile.Path}' and start again.");
 
-            this.Settings = CommandLine is not null
-                                ? CommandLine(settings)
-                                : settings;
+            this.commandLine         = CommandLine;
+            this.configuredSettings  = fileSettings;
+            this.settings            = CommandLine is not null
+                                           ? CommandLine(fileSettings)
+                                           : fileSettings;
+
+            this.startupDirectory    = BesideTheConfiguration(this.settings.Directory);
+            this.startupHTTPListen   = this.settings.HTTPListen;
+            this.startupHTTPPort     = this.settings.HTTPPort;
+            this.startupTLS          = this.settings.TLS;
+            this.startupHTTPEnabled  = this.settings.HTTP;
+            this.startupSFTPEnabled  = this.settings.SFTP;
 
             #endregion
 
             #region The uploads
 
-            this.Uploads = new UploadStore(BesideTheConfiguration(Settings.Directory),
-                                           TimeProvider,
-                                           problem => this.Log.Warning(problem, "logserver", "uploads"));
+            this.Uploads = new UploadStore(this.startupDirectory,
+                                           this.TimeProvider,
+                                           problem => this.Log.Warning(problem, "logserver", "uploads"),
+                                           UploadQuota.FromSettings(this.settings),
+                                           FreeSpace);
 
             var kept = this.Uploads.Load();
+
+            LoadUploaderStationScopes();
 
             this.Log.Info($"{kept} upload(s) are kept in '{Uploads.Directory}'.", "logserver", "uploads");
 
@@ -328,14 +415,17 @@ namespace cloud.charging.open.LogServer
                 // How long it may take is the section's, not Hermod's half
                 // minute, which a large file over a slow line does not make.
                 this.UploadServer           = new HTTPServer(
-                                                  IPAddress:                  Settings.HTTPListen,
-                                                  TCPPort:                    Settings.HTTPPort,
-                                                  HTTPServerName:             $"OpenChargingCloud {Kind.Product} v{this.Version}",
-                                                  ServerCertificateSelector:  certificate is not null
-                                                                                  ? (server, client) => certificate.ChainFor(server, client).Certificate
-                                                                                  : null,
-                                                  MaxHTTPBodySize:            (UInt64) Settings.MaxFileSize,
-                                                  BodyReadTimeout:            Settings.HTTPUploadTimeout
+                                                  IPAddress:                   Settings.HTTPListen,
+                                                  TCPPort:                     Settings.HTTPPort,
+                                                  HTTPServerName:              $"OpenChargingCloud {Kind.Product} v{this.Version}",
+                                                  ServerCertificateSelector:   certificate is not null
+                                                                                   ? (server, client) => certificate.ChainFor(server, client).Certificate
+                                                                                   : null,
+                                                  ClientCertificateValidator:  certificate is not null && Settings.ClientCertificates != UploadClientCertificates.Off
+                                                                                   ? ValidateUploadClientCertificate
+                                                                                   : null,
+                                                  MaxHTTPBodySize:             (UInt64) Settings.MaxFileSize,
+                                                  BodyReadTimeout:             Settings.HTTPUploadTimeout
                                               );
 
                 if (certificate is not null)
@@ -358,15 +448,25 @@ namespace cloud.charging.open.LogServer
 
                 var incoming   = Path.Combine(Uploads.Directory, SftpIncoming);
 
+                // A write-only dropbox for uploaders: an uploader may put and
+                // rename files in /upload (Write: upload:run), while listing or
+                // reading staged files in /upload requires uploads:read
+                // (operators and administrators alone).
                 this.SftpArea  = new SftpArea(
                                      SftpUploadArea,
                                      incoming,
                                      SftpArea.IsFileName,
-                                     Read:   Permission.Run(LogServerAccess.Upload),
-                                     Write:  Permission.Run(LogServerAccess.Upload)
+                                     Read:   Permission.Read(LogServerAccess.Uploads),
+                                     Write:  Permission.Run (LogServerAccess.Upload)
                                  ) {
-                                     MaxFileSize  = Settings.MaxFileSize,
-                                     Tags         = [ "logserver", "uploads" ]
+                                     MaxFileSize        = Settings.MaxFileSize,
+                                     AllowSubfolders    = true,
+                                     TemporarySuffixes  = [ SftpArea.TemporarySuffix, SFTPLocation.PartSuffix ],
+                                     AcceptName         = CheckIncomingSftpName,
+                                     AcceptAccountName  = CheckIncomingSftpAccountName,
+                                     AcceptSubfolder    = CheckIncomingSftpSubfolder,
+                                     AcceptContent      = CheckIncomingSftpContent,
+                                     Tags               = [ "logserver", "uploads" ]
                                  };
 
                 this.SftpArea.Changed += TakeInSftpUpload;
@@ -425,7 +525,144 @@ namespace cloud.charging.open.LogServer
 
         #endregion
 
-        #region (private) TakeInSftpUpload(Changed)
+        #region (private) TryAllowUploadRate(Key, out Refusal)
+
+        /// <summary>
+        /// Sliding 60-second upload rate limit per uploader (or per remote IP
+        /// address for anonymous HTTP uploads).
+        /// </summary>
+        private Boolean TryAllowUploadRate(String                            Key,
+                                           [NotNullWhen(false)] out String?  Refusal)
+        {
+
+            Refusal = null;
+
+            if (Settings.MaxUploadsPerMinute is not Int32 limit)
+                return true;
+
+            var now     = TimeProvider.GetUtcNow();
+            var cutoff  = now - TimeSpan.FromMinutes(1);
+
+            lock (rateLock)
+            {
+
+                if (!uploadRate.TryGetValue(Key, out var timestamps))
+                {
+                    timestamps = new Queue<DateTimeOffset>();
+                    uploadRate[Key] = timestamps;
+                }
+
+                while (timestamps.Count > 0 && timestamps.Peek() <= cutoff)
+                    timestamps.Dequeue();
+
+                if (timestamps.Count >= limit)
+                {
+                    Refusal = $"Too many uploads: at most {limit} upload(s) per minute are taken (\"maxUploadsPerMinute\").";
+                    return false;
+                }
+
+                timestamps.Enqueue(now);
+                return true;
+
+            }
+
+        }
+
+        #endregion
+
+        #region (private) CheckIncomingSftpName(Name) / CheckIncomingSftpContent(Name, FilePath) / TakeInSftpUpload(Changed)
+
+        private String? CheckIncomingSftpName(String Name)
+
+            => Settings.SFTP
+                   ? null
+                   : "SFTP uploads are currently switched off.";
+
+        private String? CheckIncomingSftpAccountName(IUser   Account,
+                                                     String  Name)
+        {
+
+            var uploader  = Account.Id.ToString();
+            var station   = Name.IndexOf('/') is Int32 slash and > 0
+                                ? Name[..slash]
+                                : uploader;
+
+            if (!IsValidChargingStationName(station))
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                return $"'{station}' is no name of a charging station.";
+            }
+
+            if (WhyMayNotUploadForStation(uploader, station) is String refusal)
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                Log.Warning($"'{uploader}' was refused an SFTP upload to '/{SftpUploadArea}/{Name}': {refusal}",
+                            "logserver", "uploads", "sftp", "auth", "security");
+                return refusal;
+            }
+
+            return null;
+
+        }
+
+        private String? CheckIncomingSftpSubfolder(IUser   Account,
+                                                   String  Subfolder)
+        {
+
+            var uploader = Account.Id.ToString();
+
+            if (!IsValidChargingStationName(Subfolder))
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                return $"'{Subfolder}' is no name of a charging station.";
+            }
+
+            if (WhyMayNotUploadForStation(uploader, Subfolder) is String refusal)
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                Log.Warning($"'{uploader}' was refused an SFTP station folder '/{SftpUploadArea}/{Subfolder}': {refusal}",
+                            "logserver", "uploads", "sftp", "auth", "security");
+                return refusal;
+            }
+
+            return null;
+
+        }
+
+        /// <summary>
+        /// Check storage limits before an SFTP upload is put in place, so that
+        /// a full store refuses the SFTP operation right away.
+        /// </summary>
+        private String? CheckIncomingSftpContent(String  Name,
+                                                 String  FilePath)
+        {
+
+            if (!Settings.SFTP)
+                return "SFTP uploads are currently switched off.";
+
+            if (Name.EndsWith(SFTPLocation.PartSuffix, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var size     = new FileInfo(FilePath).Length;
+            var station  = Name.IndexOf('/') is Int32 slash and > 0
+                               ? Name[..slash]
+                               : "";
+
+            if (Settings.MaxStationSize is Int64 maxStation && size > maxStation)
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                return $"The file ({SizeOf(size)}) is larger than the {SizeOf(maxStation)} kept for one charging station (\"maxStationSize\").";
+            }
+
+            if (!Uploads.CanAccept(station, size, FileAlreadyOnVolume: true, out var refusal))
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                return refusal;
+            }
+
+            return null;
+
+        }
 
         /// <summary>
         /// A file put in place over SFTP, taken out of the area and into the
@@ -442,34 +679,79 @@ namespace cloud.charging.open.LogServer
             if (Changed.Change != SftpAreaChange.PutInPlace)
                 return;
 
-            // An upload under the name it goes by until its last byte is there -
-            // "<name>.part", as the white paper "SFTP for Logfile Uploads and
-            // Firmware Downloads" has it - is not done yet: its uploader renames
-            // it next, and that rename is what is taken in. Taken in now, the
-            // rename would find nothing, and the upload would fail.
+            // An upload under "<name>.part" is held privately for its SFTP
+            // session until renamed into place; should one ever reach here,
+            // leave it alone.
             if (Changed.Name.EndsWith(SFTPLocation.PartSuffix, StringComparison.OrdinalIgnoreCase))
                 return;
 
-            var uploader = Changed.Account.Id.ToString();
+            var uploader         = Changed.Account.Id.ToString();
+            var slash            = Changed.Name.IndexOf('/');
+            var chargingStation  = slash > 0 ? Changed.Name[..slash]        : uploader;
+            var fileName         = slash > 0 ? Changed.Name[(slash + 1)..]  : Changed.Name;
+            var staged           = Changed.Area.FileOf(Changed.Name);
 
             try
             {
 
-                var upload = Uploads.KeepFile(Changed.Area.FileOf(Changed.Name),
+                if (WhyMayNotUploadForStation(uploader, chargingStation) is String stationRefusal)
+                {
+                    Interlocked.Increment(ref sftpUploadsRefused);
+                    Log.Warning($"An SFTP upload of '{Changed.Name}' by '{uploader}' from {Changed.From} was refused: {stationRefusal}",
+                                "logserver", "uploads", "sftp", "auth", "security");
+                    return;
+                }
+
+                if (!TryAllowUploadRate($"user:{uploader}", out var rateRefusal))
+                {
+                    Interlocked.Increment(ref sftpUploadsRefused);
+                    Log.Warning($"An SFTP upload of '{Changed.Name}' by '{uploader}' from {Changed.From} was refused: {rateRefusal}",
+                                "logserver", "uploads", "sftp");
+                    return;
+                }
+
+                var upload = Uploads.KeepFile(staged,
                                               UploadProtocol.SFTP,
                                               uploader,
-                                              uploader,
-                                              Changed.Name,
+                                              chargingStation,
+                                              fileName,
                                               Unmapped(Changed.From));
 
-                Log.Notice($"'{uploader}' uploaded '{upload.FileName}' over SFTP from {Changed.From}: {SizeOf(upload.Size)}, kept as upload {upload.Id}.",
+                Log.Notice($"'{uploader}' uploaded '{upload.FileName}' of '{upload.ChargingStation}' over SFTP from {Changed.From}: {SizeOf(upload.Size)}, kept as upload {upload.Id}.",
                            "logserver", "uploads", "sftp");
 
+            }
+            catch (UploadQuotaExceededException quotaProblem)
+            {
+                Interlocked.Increment(ref sftpUploadsRefused);
+                Log.Warning($"An SFTP upload of '{Changed.Name}' by '{uploader}' from {Changed.From} was refused: {quotaProblem.Message}",
+                            "logserver", "uploads", "sftp");
             }
             catch (Exception problem)
             {
                 Log.Error($"What '{uploader}' uploaded over SFTP as '{Changed.Name}' could not be kept: {problem.Message}",
                           "logserver", "uploads", "sftp");
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(staged))
+                        File.Delete(staged);
+
+                    if (slash > 0 &&
+                        Path.GetDirectoryName(staged) is String subDir &&
+                        !String.Equals(subDir, Changed.Area.Directory, StringComparison.OrdinalIgnoreCase) &&
+                        Directory.Exists(subDir) &&
+                        !Directory.EnumerateFileSystemEntries(subDir).Any())
+                    {
+                        Directory.Delete(subDir);
+                    }
+                }
+                catch (Exception problem) when (problem is IOException or UnauthorizedAccessException)
+                {
+                    Log.Warning($"What an SFTP upload left in '{staged}' could not be taken away: {problem.Message}", "logserver", "uploads", "sftp");
+                }
             }
 
         }
@@ -477,7 +759,7 @@ namespace cloud.charging.open.LogServer
         #endregion
 
 
-        #region UnfinishedSftpUploadsKeptFor / (private) ForgetUnfinishedSftpUploads(OlderThan)
+        #region UnfinishedSftpUploadsKeptFor / (private) ForgetUnfinishedSftpUploads(OlderThan) / RunMaintenance()
 
         /// <summary>
         /// How long a file under "&lt;name&gt;.part" that was never renamed is
@@ -485,6 +767,51 @@ namespace cloud.charging.open.LogServer
         /// takes long, and one left for a day is one its uploader gave up.
         /// </summary>
         public TimeSpan UnfinishedSftpUploadsKeptFor { get; set; } = TimeSpan.FromDays(1);
+
+        /// <summary>
+        /// Sweep abandoned SFTP ".part" files and expire uploads older than
+        /// <see cref="LogServerSettings.RetentionDays"/>.
+        /// </summary>
+        public void RunMaintenance()
+        {
+
+            ForgetUnfinishedSftpUploads(OlderThan: UnfinishedSftpUploadsKeptFor);
+
+            var expired = Uploads.ExpireNow();
+
+            if (expired.Count > 0)
+                Log.Notice($"{expired.Count} upload(s) older than {Settings.RetentionDays} day(s) expired and were removed.",
+                           "logserver", "uploads", "retention");
+
+        }
+
+        private async Task RunMaintenanceLoop(CancellationToken CancellationToken)
+        {
+
+            var interval = MaintenanceInterval > TimeSpan.Zero
+                               ? MaintenanceInterval
+                               : TimeSpan.FromMinutes(1);
+
+            using var timer = new PeriodicTimer(interval);
+
+            try
+            {
+                while (await timer.WaitForNextTickAsync(CancellationToken))
+                {
+                    try
+                    {
+                        RunMaintenance();
+                    }
+                    catch (Exception problem)
+                    {
+                        Log.Warning($"Periodic upload maintenance failed: {problem.Message}", "logserver", "uploads");
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            { }
+
+        }
 
         /// <summary>
         /// Take away what uploads over SFTP left under "&lt;name&gt;.part" and
@@ -499,7 +826,7 @@ namespace cloud.charging.open.LogServer
 
             var before = TimeProvider.GetUtcNow() - OlderThan;
 
-            foreach (var part in Directory.EnumerateFiles(SftpArea.Directory, "*" + SFTPLocation.PartSuffix))
+            foreach (var part in Directory.EnumerateFiles(SftpArea.Directory, "*" + SFTPLocation.PartSuffix, SearchOption.AllDirectories))
             {
                 try
                 {
@@ -518,6 +845,17 @@ namespace cloud.charging.open.LogServer
                 }
             }
 
+            foreach (var subDir in Directory.EnumerateDirectories(SftpArea.Directory))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(subDir).Any())
+                        Directory.Delete(subDir);
+                }
+                catch (Exception problem) when (problem is IOException or UnauthorizedAccessException)
+                { }
+            }
+
         }
 
         #endregion
@@ -533,9 +871,9 @@ namespace cloud.charging.open.LogServer
         private String GuessedHost()
         {
 
-            if (!Settings.HTTPListen.TryGetValue(out IPvXAddress _))
+            if (!startupHTTPListen.TryGetValue(out IPvXAddress _))
             {
-                var address = Settings.HTTPListen.ToString();
+                var address = startupHTTPListen.ToString();
                 return address.Contains(':') && !address.StartsWith('[')
                            ? $"[{address}]"
                            : address;
@@ -644,7 +982,12 @@ namespace cloud.charging.open.LogServer
                             $"Give the upload port a certificate (\"{LogServerSettings.SectionName}.tls\", or --upload-https), or put a proxy that speaks TLS in front and tell \"{LogServerSettings.SectionName}.publicURL\" its \"https\" URL.",
                             "logserver", "http", "security");
 
-            if (UploadServer is not null && Settings.PublicURL is null && Settings.HTTPListen.TryGetValue(out IPvXAddress _))
+            if (UploadServer is not null && !UploadsOverHTTPS && Settings.ClientCertificates != UploadClientCertificates.Off)
+                Log.Warning($"\"{LogServerSettings.SectionName}.clientCertificates\" is \"{LogServerSettings.TextOf(Settings.ClientCertificates)}\", " +
+                            $"but the upload port speaks plain HTTP: give the upload port a certificate (\"{LogServerSettings.SectionName}.tls\", or --upload-https).",
+                            "logserver", "http", "tls", "security");
+
+            if (UploadServer is not null && Settings.PublicURL is null && startupHTTPListen.TryGetValue(out IPvXAddress _))
                 Log.Info($"Charging stations are told to upload to {UploadURL}, a guess from the name of this machine: where they know it by another name, say it in \"{LogServerSettings.SectionName}.publicURL\" (or --upload-url).",
                          "logserver", "http");
 
@@ -652,6 +995,9 @@ namespace cloud.charging.open.LogServer
                 Log.Warning($"SFTP uploads are switched on in the \"{LogServerSettings.SectionName}\" section, but the node serves no SFTP: " +
                              "the SSH server is off, or the \"ssh\" section says \"sftp\": false.",
                             "logserver", "sftp");
+
+            maintenanceCancellation  = new CancellationTokenSource();
+            maintenanceLoop          = RunMaintenanceLoop(maintenanceCancellation.Token);
 
             return Task.CompletedTask;
 
@@ -664,11 +1010,252 @@ namespace cloud.charging.open.LogServer
         protected override async Task OnStopping()
         {
 
+            if (maintenanceCancellation is not null)
+            {
+                await maintenanceCancellation.CancelAsync();
+                if (maintenanceLoop is not null)
+                    await maintenanceLoop;
+                maintenanceCancellation.Dispose();
+                maintenanceCancellation = null;
+                maintenanceLoop         = null;
+            }
+
             if (UploadServer is not null)
                 await UploadServer.Stop();
 
             await base.OnStopping();
 
+        }
+
+        #endregion
+
+        #region (protected override) OnReload()
+
+        /// <summary>
+        /// Reload the "logServer" section from the configuration file, refresh
+        /// the upload port's certificate, and sweep expired uploads on SIGHUP /
+        /// <c>systemctl reload</c>.
+        /// </summary>
+        protected override async Task OnReload()
+        {
+
+            _ = UploadCertificate?.Current;
+
+            await settingsLock.WaitAsync();
+
+            try
+            {
+
+                LoadUploaderStationScopes();
+
+                if (ConfigFile.TryPreviewSection(LogServerSettings.SectionName, new JObject(), out var section, out var fileError))
+                {
+                    if (LogServerSettings.TryParse(section, out var reloadedFile, out var parseError))
+                    {
+                        var effective = commandLine is not null
+                                            ? commandLine(reloadedFile)
+                                            : reloadedFile;
+
+                        ApplyRuntimeSettingsLocked(reloadedFile, effective);
+
+                        Log.Notice($"Reloaded the \"{LogServerSettings.SectionName}\" section.", "logserver", "systemd");
+                    }
+                    else
+                    {
+                        Log.Warning($"Reloading the \"{LogServerSettings.SectionName}\" section failed: {parseError}", "logserver", "systemd");
+                    }
+                }
+                else
+                {
+                    Log.Warning($"Reloading '{ConfigFile.Path}' failed: {fileError}", "logserver", "systemd");
+                }
+
+            }
+            finally
+            {
+                settingsLock.Release();
+            }
+
+            RunMaintenance();
+
+        }
+
+        #endregion
+
+        #region TryUpdateSettings(Patch, By) / WaitingForRestart / OverriddenByCommandLine
+
+        /// <summary>
+        /// Merge the given fields into the "logServer" section of the
+        /// configuration file and apply live runtime settings immediately.
+        /// </summary>
+        public async Task<LogServerSettingsChange> TryUpdateSettings(JObject  Patch,
+                                                                     String   By)
+        {
+
+            foreach (var property in Patch.Properties())
+            {
+                if (!LogServerSettings.KnownKeys.Contains(property.Name))
+                    return new LogServerSettingsChange(LogServerSettingsChangeOutcome.Refused,
+                                                       $"\"{property.Name}\" is no setting of the \"{LogServerSettings.SectionName}\" section.",
+                                                       [], []);
+            }
+
+            var values   = new JObject();
+            var removed  = new List<String>();
+
+            foreach (var property in Patch.Properties())
+            {
+                if (property.Value.Type == JTokenType.Null ||
+                    (property.Name == "publicURL" && property.Value.Type == JTokenType.String && String.IsNullOrWhiteSpace(property.Value.Value<String>())))
+                {
+                    removed.Add(property.Name);
+                }
+                else
+                {
+                    values[property.Name] = property.Value.DeepClone();
+                }
+            }
+
+            await settingsLock.WaitAsync();
+
+            try
+            {
+
+                if (!ConfigFile.TryPreviewSection(LogServerSettings.SectionName, values, removed, out var previewSection, out var previewError))
+                    return new LogServerSettingsChange(LogServerSettingsChangeOutcome.NotSaved, previewError, [], []);
+
+                if (!LogServerSettings.TryParse(previewSection, out var fileSettings, out var parseError))
+                    return new LogServerSettingsChange(LogServerSettingsChangeOutcome.Refused, parseError, [], []);
+
+                if (!ConfigFile.TryMergeSection(LogServerSettings.SectionName, values, removed, out var writeError))
+                    return new LogServerSettingsChange(LogServerSettingsChangeOutcome.NotSaved, writeError, [], []);
+
+                var effective = commandLine is not null
+                                    ? commandLine(fileSettings)
+                                    : fileSettings;
+
+                ApplyRuntimeSettingsLocked(fileSettings, effective);
+
+                var waiting     = WaitingForRestart;
+                var overridden  = OverriddenByCommandLine.Where(Patch.ContainsKey).ToList();
+
+                Log.Notice($"'{By}' updated the \"{LogServerSettings.SectionName}\" settings.", "logserver", "configuration");
+
+                var notes = new List<String>();
+
+                if (waiting.Count > 0)
+                    notes.Add($"{String.Join(", ", waiting)} will take effect at the next start");
+
+                if (overridden.Count > 0)
+                    notes.Add($"{String.Join(", ", overridden)} {(overridden.Count == 1 ? "is" : "are")} overridden by a command-line switch of this start");
+
+                var said = notes.Count == 0
+                               ? "Saved, and in effect."
+                               : $"Saved ({String.Join("; ", notes)}).";
+
+                return new LogServerSettingsChange(LogServerSettingsChangeOutcome.Changed,
+                                                   said,
+                                                   waiting,
+                                                   overridden);
+
+            }
+            finally
+            {
+                settingsLock.Release();
+            }
+
+        }
+
+        private void ApplyRuntimeSettingsLocked(LogServerSettings  FileSettings,
+                                                LogServerSettings  EffectiveSettings)
+        {
+
+            configuredSettings  = FileSettings;
+            settings            = EffectiveSettings;
+
+            Uploads.Quota       = UploadQuota.FromSettings(EffectiveSettings);
+
+            if (SftpArea is not null)
+                SftpArea.MaxFileSize = EffectiveSettings.MaxFileSize;
+
+            if (UploadServer is not null)
+            {
+                UploadServer.MaxHTTPBodySize             = (UInt64) EffectiveSettings.MaxFileSize;
+                UploadServer.BodyReadTimeout             = EffectiveSettings.HTTPUploadTimeout;
+                UploadServer.ClientCertificateValidator  = UploadsOverHTTPS && EffectiveSettings.ClientCertificates != UploadClientCertificates.Off
+                                                               ? ValidateUploadClientCertificate
+                                                               : null;
+            }
+
+            if (EffectiveSettings.RetentionDays is not null)
+            {
+                var expired = Uploads.ExpireNow();
+                if (expired.Count > 0)
+                    Log.Notice($"{expired.Count} upload(s) older than {EffectiveSettings.RetentionDays} day(s) expired and were removed.",
+                               "logserver", "uploads", "retention");
+            }
+
+        }
+
+        /// <summary>
+        /// Setting keys saved in configuration that wait for a process restart
+        /// because they change a bound socket, TLS setup, or directory.
+        /// </summary>
+        public IReadOnlyList<String> WaitingForRestart
+        {
+            get
+            {
+
+                var current     = Settings;
+                var comparison  = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                var waiting     = new List<String>();
+
+                if (!String.Equals(BesideTheConfiguration(current.Directory), startupDirectory, comparison))
+                    waiting.Add("directory");
+
+                if (current.HTTP && !startupHTTPEnabled)
+                    waiting.Add("http");
+
+                if (LogServerSettings.TextOf(current.HTTPListen) != LogServerSettings.TextOf(startupHTTPListen))
+                    waiting.Add("httpListen");
+
+                if (current.HTTPPort != startupHTTPPort)
+                    waiting.Add("httpPort");
+
+                var currentTLS  = current.TLS?.ToJSON().ToString(Newtonsoft.Json.Formatting.None) ?? "";
+                var startedTLS  = startupTLS?. ToJSON().ToString(Newtonsoft.Json.Formatting.None) ?? "";
+                if (currentTLS != startedTLS)
+                    waiting.Add("tls");
+
+                if (current.SFTP && !startupSFTPEnabled)
+                    waiting.Add("sftp");
+
+                return waiting;
+
+            }
+        }
+
+        /// <summary>
+        /// Setting keys currently overridden by a command-line switch of this start.
+        /// </summary>
+        public IReadOnlyList<String> OverriddenByCommandLine
+        {
+            get
+            {
+
+                var fileJson       = ConfiguredSettings.ToJSON();
+                var effectiveJson  = Settings.ToJSON();
+                var overridden     = new List<String>();
+
+                foreach (var property in effectiveJson.Properties())
+                {
+                    if (!JToken.DeepEquals(fileJson[property.Name], property.Value))
+                        overridden.Add(property.Name);
+                }
+
+                return overridden;
+
+            }
         }
 
         #endregion
@@ -684,11 +1271,13 @@ namespace cloud.charging.open.LogServer
 
             var listeners = new List<String>();
 
-            if (UploadServer is not null)
+            if (UploadServer is not null && Settings.HTTP)
                 listeners.Add($"by HTTP PUT on {UploadURL}<charging station>/<file name>" +
+                              (Settings.ClientCertificates == UploadClientCertificates.Require ? " (mTLS required)" :
+                               Settings.ClientCertificates == UploadClientCertificates.Allow   ? " (mTLS optional)" : "") +
                               (UploadURL.ToString() != UploadListenURL ? $" (listening on {UploadListenURL})" : ""));
 
-            if (SftpArea is not null)
+            if (SftpArea is not null && Settings.SFTP)
                 listeners.Add(SFTPEnabled
                                   ? $"over SFTP on port {SSHPort} in /{SftpUploadArea}"
                                   : $"over SFTP - which the node does not serve now");
@@ -712,34 +1301,49 @@ namespace cloud.charging.open.LogServer
             var latest = Uploads.Latest;
 
             return new (
-                       new JProperty("directory",           Uploads.Directory),
-                       new JProperty("http",                UploadServer is not null
-                                                                ? new JObject(
-                                                                      new JProperty("listening",    UploadServer.IsRunning),
-                                                                      new JProperty("url",          UploadURL.ToString()),
-                                                                      new JProperty("publicURL",    Settings.PublicURL?.ToString()),
-                                                                      new JProperty("listen",       UploadListenURL),
-                                                                      new JProperty("tls",          UploadsOverHTTPS),
-                                                                      new JProperty("certificate",  UploadCertificate?.ToJSON()),
-                                                                      new JProperty("timeout",      (Int64) Settings.HTTPUploadTimeout.TotalSeconds),
-                                                                      new JProperty("anonymous",  Settings.AnonymousHTTP),
-                                                                      new JProperty("refused",    HTTPUploadsRefused)
-                                                                  )
-                                                                : null),
-                       new JProperty("sftp",                SftpArea is not null
-                                                                ? new JObject(
-                                                                      new JProperty("serving",    SFTPEnabled),
-                                                                      new JProperty("port",       SSHPort?.ToUInt16()),
-                                                                      new JProperty("path",       $"/{SftpUploadArea}"),
-                                                                      new JProperty("passwords",  SSHPasswords)
-                                                                  )
-                                                                : null),
-                       new JProperty("maxFileSize",         Settings.MaxFileSize),
-                       new JProperty("uploads",             Uploads.Count),
-                       new JProperty("totalSize",           Uploads.TotalSize),
-                       new JProperty("uploaders",           Uploads.Uploaders.Count),
-                       new JProperty("chargingStations",    Uploads.ChargingStations.Count),
-                       new JProperty("latest",              latest?.ToJSON())
+                       new JProperty("directory",             Uploads.Directory),
+                       new JProperty("http",                  UploadServer is not null && Settings.HTTP
+                                                                  ? new JObject(
+                                                                        new JProperty("listening",           UploadServer.IsRunning),
+                                                                        new JProperty("url",                 UploadURL.ToString()),
+                                                                        new JProperty("publicURL",           Settings.PublicURL?.ToString()),
+                                                                        new JProperty("listen",              UploadListenURL),
+                                                                        new JProperty("tls",                 UploadsOverHTTPS),
+                                                                        new JProperty("clientCertificates",  LogServerSettings.TextOf(Settings.ClientCertificates)),
+                                                                        new JProperty("certificate",         UploadCertificate?.ToJSON()),
+                                                                        new JProperty("timeout",             (Int64) Settings.HTTPUploadTimeout.TotalSeconds),
+                                                                        new JProperty("anonymous",           Settings.AnonymousHTTP),
+                                                                        new JProperty("refused",             HTTPUploadsRefused)
+                                                                    )
+                                                                  : null),
+                       new JProperty("sftp",                  SftpArea is not null && Settings.SFTP
+                                                                  ? new JObject(
+                                                                        new JProperty("serving",    SFTPEnabled),
+                                                                        new JProperty("port",       SSHPort?.ToUInt16()),
+                                                                        new JProperty("path",       $"/{SftpUploadArea}"),
+                                                                        new JProperty("passwords",  SSHPasswords),
+                                                                        new JProperty("refused",    SFTPUploadsRefused)
+                                                                    )
+                                                                  : null),
+                       new JProperty("waitingForRestart",     new JArray(WaitingForRestart)),
+                       new JProperty("overriddenBySwitches",  new JArray(OverriddenByCommandLine)),
+                       new JProperty("maxFileSize",           Settings.MaxFileSize),
+                       new JProperty("maxTotalSize",          Settings.MaxTotalSize),
+                       new JProperty("maxUploads",            Settings.MaxUploads),
+                       new JProperty("maxStationSize",        Settings.MaxStationSize),
+                       new JProperty("maxUploadsPerStation",  Settings.MaxUploadsPerStation),
+                       new JProperty("retentionDays",         Settings.RetentionDays),
+                       new JProperty("minFreeSpace",          Settings.MinFreeSpace),
+                       new JProperty("maxUploadsPerMinute",   Settings.MaxUploadsPerMinute),
+                       new JProperty("evictOldest",           Settings.EvictOldest),
+                       new JProperty("freeSpace",             Uploads.AvailableFreeSpace),
+                       new JProperty("uploads",               Uploads.Count),
+                       new JProperty("totalSize",             Uploads.TotalSize),
+                       new JProperty("evicted",               Uploads.EvictedCount),
+                       new JProperty("expired",               Uploads.ExpiredCount),
+                       new JProperty("uploaders",             Uploads.Uploaders.Count),
+                       new JProperty("chargingStations",      Uploads.ChargingStations.Count),
+                       new JProperty("latest",                latest?.ToJSON())
                    );
 
         }
